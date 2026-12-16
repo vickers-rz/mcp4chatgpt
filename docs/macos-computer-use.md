@@ -116,6 +116,31 @@ The following operations currently remain native-first because their existing se
 
 The native helper is still signed as a stable background app so macOS TCC permissions remain attached to a stable code identity.
 
+### Native helper signing and cache validation
+
+The helper cache is not trusted based on the Swift source hash alone. A cache hit now requires all of the following:
+
+- The source SHA-256, architecture, signing metadata schema, and selected certificate fingerprint match.
+- The embedded leaf certificate fingerprint matches the selected Keychain identity, not merely its display name.
+- `codesign --verify --strict` validates the sealed bundle.
+- `security verify-cert -p codeSign -R ocsp -R require` validates the embedded certificate chain and checks revocation status.
+- The Team ID remains unchanged, preserving the existing bundle ID + Team ID code identity used by macOS TCC.
+- Gatekeeper assessment is performed. A Developer ID build must pass it. A local Apple Development build may be used only from the private per-user cache and only when the app and executable are not quarantined; Apple Development certificates are not distribution/notarization identities.
+
+The certificate can be pinned in the project-local `.env` file:
+
+```text
+MCP_COMPUTER_CODESIGN_IDENTITY=<40-character SHA-1 fingerprint>
+```
+
+A fingerprint is preferred over a certificate common name because Apple can issue a replacement certificate with the same display name. The value is a local machine setting and should not be committed to the repository.
+
+If `codesign` stalls while signing, inspect the macOS Keychain authorization dialog. If it identifies `/usr/bin/codesign` requesting access to this signing private key, approve that specific application (prefer **Always Allow** for the repeated local build workflow). Do not change the key to allow every application. A timeout at this step is a private-key access/ACL problem, not a reason to recreate the certificate.
+
+On this Mac, the previous Apple Development certificate was manually revoked and its replacement issued on 2026-11-19. The local `.env` is pinned to the replacement certificate. The current Apple Development identity passes certificate-chain and OCSP validation. `spctl --assess` rejects this locally built, non-notarized Apple Development helper; that is expected for a development identity and is not treated as proof of a revoked or invalid certificate. For distribution outside this Mac, use a Developer ID Application certificate and notarize the app.
+
+After rebuilding, the native helper smoke test succeeded. Its TCC preflight checks remained true for Accessibility, Screen Recording, and event posting. The existing Bundle ID and Team ID were retained, and the previously granted permissions remained effective.
+
 ## Fallback and replay safety
 
 The router never blindly retries state-changing work.
