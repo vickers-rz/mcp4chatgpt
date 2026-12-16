@@ -10,6 +10,7 @@ MCP_HEALTH_HOST="${MCP_HEALTH_HOST:-127.0.0.1}"
 MCP_COMPUTER_MODE="${MCP_COMPUTER_MODE:-off}"
 MCP_COMPUTER_ALLOWED_APPS="${MCP_COMPUTER_ALLOWED_APPS:-}"
 MCP_COMPUTER_BACKEND="${MCP_COMPUTER_BACKEND:-auto}"
+MCP_PERSONAL_FULL_ACCESS="${MCP_PERSONAL_FULL_ACCESS:-0}"
 export MCP_BIND_HOST MCP_BIND_PORT MCP_PUBLIC_BASE_URL MCP_EXTERNAL_TUNNEL MCP_HEALTH_HOST
 export MCP_COMPUTER_MODE MCP_COMPUTER_ALLOWED_APPS MCP_COMPUTER_BACKEND MCP_PERSONAL_FULL_ACCESS
 LOCAL_HEALTH=""
@@ -102,11 +103,55 @@ tunnel_pid() {
 }
 
 local_ok() {
-  curl -fsS --connect-timeout 5 "$LOCAL_HEALTH" >/dev/null 2>&1
+  curl -fsS --connect-timeout 5 --max-time 8 "$LOCAL_HEALTH" >/dev/null 2>&1
 }
 
 public_ok() {
-  curl -fsS --connect-timeout 10 "$PUBLIC_HEALTH" >/dev/null 2>&1
+  curl -fsS --connect-timeout 10 --max-time 15 "$PUBLIC_HEALTH" >/dev/null 2>&1
+}
+
+# Discover the running service without modifying the selected startup profile.
+runtime_connector() {
+  curl -fsS --connect-timeout 3 --max-time 5 "${LOCAL_HEALTH%/health}/.well-known/oauth-protected-resource/mcp" 2>/dev/null | python3 -c '
+import json, sys
+from urllib.parse import urlsplit
+url = json.load(sys.stdin)["resource"]
+parts = urlsplit(url)
+if parts.scheme not in ("http", "https") or not parts.hostname or parts.username is not None or parts.password is not None or parts.query or parts.fragment or not parts.path.endswith("/mcp"):
+    raise ValueError("Invalid MCP resource URL")
+print(url)
+' 2>/dev/null
+}
+
+is_local_endpoint() {
+  python3 - "$1" <<'PYHOST'
+import ipaddress
+import socket
+import sys
+from urllib.parse import urlsplit
+
+host = (urlsplit(sys.argv[1]).hostname or "").rstrip(".").lower()
+try:
+    ip = ipaddress.ip_address(host)
+except ValueError:
+    try:
+        ip = ipaddress.ip_address(socket.inet_aton(host))
+    except OSError:
+        sys.exit(0 if host == "localhost" or host.endswith(".localhost") else 1)
+sys.exit(0 if not ip.is_global else 1)
+PYHOST
+}
+
+select_health_endpoint() {
+  if external_tunnel_enabled && ! is_local_endpoint "$PUBLIC_HEALTH"; then
+    return 0
+  fi
+  if [ -n "$1" ] && ! is_local_endpoint "$1"; then
+    PUBLIC_HEALTH="${1%/mcp}/health"
+  elif external_tunnel_enabled && is_local_endpoint "$PUBLIC_HEALTH"; then
+    echo "External tunnel requires a public health URL." >&2
+    return 1
+  fi
 }
 
 curl_with_retries() {
@@ -114,12 +159,11 @@ curl_with_retries() {
   attempts="${2:-3}"
   i=1
   while [ "$i" -le "$attempts" ]; do
-    if curl -fsS --connect-timeout 10 "$url"; then
+    if curl -fsS --connect-timeout 10 --max-time 15 "$url"; then
       return 0
     fi
     if [ "$i" -lt "$attempts" ]; then
-      echo
-      echo "Attempt $i failed; retrying..."
+      echo "Attempt $i failed; retrying..." >&2
       sleep 2
     fi
     i=$((i + 1))
@@ -127,7 +171,7 @@ curl_with_retries() {
   return 1
 }
 
-status() {
+status() (
   rotate_logs >/dev/null 2>&1 || true
   spid="$(service_pid)"
   tpid="$(tunnel_pid)"
@@ -138,8 +182,10 @@ status() {
     echo "MCP service: stopped"
   fi
 
+  actual_connector=""
   if local_ok; then
     echo "Local health: ok ($LOCAL_HEALTH)"
+    actual_connector=$(runtime_connector) || actual_connector=""
   else
     echo "Local health: unavailable ($LOCAL_HEALTH)"
   fi
@@ -148,19 +194,22 @@ status() {
     echo "Cloudflare Tunnel: external"
   elif [ -n "$tpid" ]; then
     echo "Cloudflare Tunnel: running pid=$tpid"
+  elif [ -n "$actual_connector" ] && [ "$actual_connector" != "${LOCAL_HEALTH%/health}/mcp" ]; then
+    echo "Cloudflare Tunnel: not tracked locally (external management possible)"
   else
     echo "Cloudflare Tunnel: stopped"
   fi
 
-  if public_ok; then
+  if select_health_endpoint "$actual_connector" && public_ok; then
     echo "Public health: ok ($PUBLIC_HEALTH)"
   else
     echo "Public health: unavailable ($PUBLIC_HEALTH)"
   fi
 
-  echo "Connector URL: $CONNECTOR_URL"
-  echo "Bind host: $MCP_BIND_HOST"
-}
+  echo "Running Connector URL: ${actual_connector:-unknown}"
+  echo "Selected profile Connector URL: $CONNECTOR_URL"
+  echo "Selected profile bind host: $MCP_BIND_HOST"
+)
 
 enable_public_profile() {
   MCP_TOOL_EXPOSURE="${MCP_PUBLIC_TOOL_EXPOSURE:-compact}"
@@ -212,25 +261,31 @@ restart_full_access() {
   start_all
 }
 
-start_all() {
-  mkdir -p "$ROOT/logs" "$ROOT/data"
-  rotate_logs
+start_all() (
+  mkdir -p "$ROOT/logs" "$ROOT/data" || return 1
+  rotate_logs || return 1
 
   if local_ok; then
     spid="$(service_pid)"
     echo "MCP service already healthy${spid:+: pid=$spid}"
   else
     echo "Starting MCP service..."
-    "$ROOT/scripts/start.sh"
+    "$ROOT/scripts/start.sh" || return 1
+  fi
+
+  if ! local_ok; then
+    echo "MCP service did not become healthy." >&2
+    return 1
   fi
 
   if external_tunnel_enabled; then
-    if public_ok; then
-      echo "External tunnel public health: ready"
-    else
-      echo "External tunnel mode enabled; skipping local cloudflared startup."
-    fi
-  elif public_ok; then
+    status
+    return 0
+  fi
+
+  actual_connector=$(runtime_connector) || actual_connector=""
+  select_health_endpoint "$actual_connector" || return 1
+  if public_ok; then
     tpid="$(tunnel_pid)"
     echo "Cloudflare Tunnel already healthy${tpid:+: pid=$tpid}"
   else
@@ -240,12 +295,12 @@ start_all() {
       return 1
     fi
     echo "Starting Cloudflare Tunnel..."
-    "$ROOT/scripts/start_tunnel.sh"
+    MCP_TUNNEL_HEALTH_URL="$PUBLIC_HEALTH" "$ROOT/scripts/start_tunnel.sh" || return 1
   fi
 
   echo
   status
-}
+)
 
 stop_pid() {
   label="$1"
@@ -288,17 +343,31 @@ restart_all() {
   start_all
 }
 
-check_all() {
+check_all() (
   rotate_logs >/dev/null 2>&1 || true
   echo "Checking local health..."
-  curl_with_retries "$LOCAL_HEALTH" 3
+  curl_with_retries "$LOCAL_HEALTH" 3 || return 1
   echo
+  actual_connector=$(runtime_connector) || {
+    echo "Unable to discover the running MCP resource URL." >&2
+    return 1
+  }
+  select_health_endpoint "$actual_connector" || return 1
+  actual_base="${PUBLIC_HEALTH%/health}"
   echo "Checking public health..."
-  curl_with_retries "$PUBLIC_HEALTH" 3
+  curl_with_retries "$actual_base/health" 3 || return 1
   echo
   echo "Checking OAuth discovery..."
-  curl_with_retries "${MCP_PUBLIC_BASE_URL%/}/.well-known/oauth-authorization-server" 3 | python3 -m json.tool
-}
+  resource=$(curl_with_retries "$actual_base/.well-known/oauth-protected-resource/mcp" 3) || return 1
+  metadata_url=$(printf '%s' "$resource" | python3 -c '
+import json, sys
+from urllib.parse import urlsplit
+issuer = urlsplit(json.load(sys.stdin)["authorization_servers"][0])
+print(issuer._replace(path="/.well-known/oauth-authorization-server" + issuer.path.rstrip("/"), query="", fragment="").geturl())
+') || return 1
+  metadata=$(curl_with_retries "$metadata_url" 3) || return 1
+  printf '%s\n' "$metadata" | python3 -m json.tool
+)
 
 open_logs() {
   mkdir -p "$ROOT/logs"

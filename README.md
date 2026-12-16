@@ -103,8 +103,12 @@ sh scripts/start_public_n100.sh
 ```
 
 This uses the public OAuth origin `https://mcp.runzhe.uk`, listens on all IPv4
-network interfaces (`0.0.0.0`), and leaves the tunnel managed by N100. This
-restores the network settings used before commit `000b7f3` (2026-09-23).
+network interfaces (`0.0.0.0`), and leaves the tunnel managed by N100.
+In external tunnel mode, startup succeeds once the Mac service is healthy.
+The controller reports public health separately at the configured public URL.
+Use `./MCP4ChatGPT.command check` to verify public reachability and OAuth discovery.
+
+This profile restores the network settings used before commit `000b7f3` (2026-09-23).
 You can also run `./MCP4ChatGPT.command restart-public` directly.
 The public profile defaults to `compact`: `server_info`, `search_web`,
 `read_webpage`, `capability_search`, `capability_get`, and `capability_call`.

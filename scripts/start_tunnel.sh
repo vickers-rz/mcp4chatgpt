@@ -27,9 +27,15 @@ if [ -z "$CLOUDFLARED" ] || [ ! -x "$CLOUDFLARED" ]; then
   exit 1
 fi
 
+health_url="${MCP_TUNNEL_HEALTH_URL:-https://mcp.runzhe.uk/health}"
+public_ready() {
+  curl -fsS --connect-timeout 3 --max-time 5 "$health_url" >/dev/null 2>&1
+}
+
 if [ -f "$PID_FILE" ]; then
   old_pid="$(cat "$PID_FILE" 2>/dev/null || true)"
   if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
+    public_ready || { echo "Running tunnel public health unavailable." >&2; exit 1; }
     echo "Cloudflare Tunnel is already running: pid=$old_pid"
     exit 0
   fi
@@ -39,7 +45,7 @@ fi
 if command -v tmux >/dev/null 2>&1; then
   if tmux has-session -t "$TMUX_SESSION" 2>/dev/null; then
     detected_pid="$(pgrep -f "$TUNNEL_PATTERN" | head -n 1 || true)"
-    if [ -n "$detected_pid" ] && curl -fsS https://mcp.runzhe.uk/health >/dev/null 2>&1; then
+    if [ -n "$detected_pid" ] && public_ready; then
       echo "$detected_pid" > "$PID_FILE"
       echo "Cloudflare Tunnel is already running in tmux: pid=$detected_pid"
       exit 0
@@ -57,7 +63,7 @@ ok=0
 for _ in 1 2 3 4 5 6 7 8 9 10; do
   sleep 1
   pid="$(pgrep -f "$TUNNEL_PATTERN" | head -n 1 || true)"
-  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && curl -fsS https://mcp.runzhe.uk/health >/dev/null 2>&1; then
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && public_ready; then
     echo "$pid" > "$PID_FILE"
     ok=1
     break
@@ -66,7 +72,7 @@ done
 
 if [ "$ok" = "1" ]; then
   echo "Cloudflare Tunnel started: pid=$pid"
-  echo "Public health: https://mcp.runzhe.uk/health"
+  echo "Public health: $health_url"
   exit 0
 fi
 
@@ -75,3 +81,4 @@ echo "Cloudflare Tunnel started but public health is not ready yet."
 echo "Check logs:"
 echo "  $OUT_LOG"
 echo "  $ERR_LOG"
+exit 1
