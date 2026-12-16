@@ -48,9 +48,11 @@ namespace = "chrome_headless"
 [downstream_mcp.wps]
 enabled = true
 transport = "stdio"
-command = "/Users/vickers/.local/bin/node"
+command = "/opt/homebrew/bin/node"
 args = ["/Users/vickers/Documents/MCP_Creator/wps-mac-bridge-poc/server/index.js"]
 cwd = "/Users/vickers/Documents/MCP_Creator/wps-mac-bridge-poc"
+# Start WPS on full tools/list, targeted capability discovery, or invocation.
+lazy_start = true
 startup_timeout = 15.0
 call_timeout = 60.0
 allow_tools = [
@@ -103,7 +105,7 @@ allow_tools = [
 # transport = "stdio"
 # command = "npx"
 # args = ["-y", "@anthropic/mcp-filesystem"]
-# cwd = "/Users/vickers"
+# cwd = "[allowed-root]"
 # startup_timeout = 15.0
 # call_timeout = 30.0
 # allow_tools = ["read_file", "list_directory"]

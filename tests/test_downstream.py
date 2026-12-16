@@ -418,6 +418,69 @@ class TestDownstreamMCPManager:
         finally:
             manager.stop_all(timeout=5)
 
+    def test_lazy_start_retries_failed_handshake(self, tmp_path, monkeypatch):
+        root = _make_toml(tmp_path, {"wps": {
+            "command": PYTHON, "args": [FAKE_SERVER], "lazy_start": True,
+        }})
+        manager = DownstreamMCPManager()
+        manager.start_all(root)
+        try:
+            with monkeypatch.context() as patch:
+                def fail_start(client):
+                    raise StdioMCPClientError("temporary handshake failure")
+                patch.setattr(StdioMCPClient, "start", fail_start)
+                manager.activate_lazy("wps")
+            assert manager.get_status()["downstream"][0]["state"] == "degraded"
+            assert manager.get_tools() == []
+            manager.activate_lazy("wps")
+            assert manager.has_tool("wps__list_pages")
+            assert manager.get_status()["downstream"][0]["state"] == "running"
+        finally:
+            manager.stop_all()
+
+    def test_lazy_start_is_deferred_and_thread_safe(self, tmp_path):
+        from concurrent.futures import ThreadPoolExecutor
+
+        config_dir = _make_toml(tmp_path, {
+            "lazy_fake": {
+                "enabled": True,
+                "lazy_start": True,
+                "transport": "stdio",
+                "command": PYTHON,
+                "args": [FAKE_SERVER],
+                "startup_timeout": 10.0,
+                "call_timeout": 5.0,
+            },
+        })
+        manager = DownstreamMCPManager()
+        try:
+            manager.start_all(config_dir)
+            status = manager.get_status()["downstream"][0]
+            assert status["state"] == "deferred"
+            assert status.get("pid") is None
+            assert manager.get_tools() == []
+            assert manager.get_status()["downstream"][0]["state"] == "deferred"
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                snapshots = list(pool.map(
+                    lambda _: manager.get_tools(start_lazy=True), range(4)
+                ))
+            assert all(
+                any(t.namespaced_name == "lazy_fake__list_pages" for t in tools)
+                for tools in snapshots
+            )
+            status = manager.get_status()["downstream"][0]
+            assert status["state"] == "running"
+            assert status["pid"] is not None
+            assert status["tool_count"] == 3
+
+            result = manager.call_tool("lazy_fake__list_pages", {})
+            assert result["structuredContent"]["pages"][0]["title"] == "Example"
+        finally:
+            manager.stop_all(timeout=5)
+
+        assert manager.get_status()["downstream"][0]["state"] == "stopped"
+
     def test_namespace_collision_safe(self, tmp_path):
         """4. namespace prevents tool name collisions"""
         config_dir = _make_toml(tmp_path, {
@@ -758,6 +821,106 @@ class TestToolRegistryDownstreamIntegration:
         finally:
             manager.stop_all(timeout=5)
 
+    def test_full_first_list_discovers_lazy_tools(self, tmp_path, monkeypatch):
+        from mcp4chatgpt.audit import AuditLogger
+        from mcp4chatgpt.config import load_config
+        from mcp4chatgpt.tools import ToolRegistry
+
+        monkeypatch.setenv("MCP_TOOL_EXPOSURE", "full")
+        monkeypatch.setenv("MCP_AUTH_SECRET", "test-secret-for-lazy-downstream")
+        monkeypatch.setenv("MCP_ALLOWED_ROOTS", str(tmp_path))
+        root = _make_toml(tmp_path, {"wps": {
+            "command": PYTHON, "args": [FAKE_SERVER], "lazy_start": True,
+        }})
+        manager = DownstreamMCPManager()
+        manager.start_all(root)
+        try:
+            registry = ToolRegistry(load_config(), AuditLogger(tmp_path / "audit.jsonl"),
+                                    downstream_manager=manager)
+            assert manager.get_status()["downstream"][0]["state"] == "deferred"
+            listed = registry.list_tools(auth_required=False)["tools"]
+            assert "wps__list_pages" in {tool["name"] for tool in listed}
+        finally:
+            manager.stop_all()
+
+    def test_lazy_downstream_starts_only_on_targeted_discovery(self, tmp_path, monkeypatch):
+        config_dir = _make_toml(tmp_path, {
+            "lazy_fake": {
+                "enabled": True,
+                "lazy_start": True,
+                "transport": "stdio",
+                "command": PYTHON,
+                "args": [FAKE_SERVER],
+                "startup_timeout": 10.0,
+            },
+            "lazy_other": {
+                "enabled": True,
+                "lazy_start": True,
+                "transport": "stdio",
+                "command": PYTHON,
+                "args": [FAKE_SERVER],
+                "startup_timeout": 10.0,
+            },
+        })
+        manager = DownstreamMCPManager()
+        manager.start_all(config_dir)
+        try:
+            from mcp4chatgpt.config import load_config
+            from mcp4chatgpt.audit import AuditLogger
+            from mcp4chatgpt.tools import ToolRegistry
+
+            monkeypatch.setenv("MCP_TOOL_EXPOSURE", "compact")
+            monkeypatch.setenv("MCP_AUTH_SECRET", "test-secret-for-lazy-downstream")
+            monkeypatch.setenv("MCP_ALLOWED_ROOTS", str(tmp_path))
+            registry = ToolRegistry(
+                load_config(), AuditLogger(tmp_path / "audit.jsonl"),
+                downstream_manager=manager,
+            )
+            states = {item["id"]: item["state"] for item in manager.get_status()["downstream"]}
+            assert states == {"lazy_fake": "deferred", "lazy_other": "deferred"}
+
+            listed = registry.list_tools(auth_required=False)["tools"]
+            names = {tool["name"] for tool in listed}
+            assert "lazy_fake__list_pages" not in names
+            assert "lazy_other__list_pages" not in names
+            registry._capability_search({"query": "unrelated"})
+            states = {item["id"]: item["state"] for item in manager.get_status()["downstream"]}
+            assert states == {"lazy_fake": "deferred", "lazy_other": "deferred"}
+
+            from concurrent.futures import ThreadPoolExecutor
+            from threading import Event
+
+            starting, release = Event(), Event()
+            start = StdioMCPClient.start
+
+            def gated_start(client):
+                if client._downstream_id == "lazy_fake":
+                    starting.set()
+                    assert release.wait(10)
+                return start(client)
+
+            with monkeypatch.context() as patch, ThreadPoolExecutor(2) as pool:
+                patch.setattr(StdioMCPClient, "start", gated_start)
+                search = pool.submit(registry._capability_search, {"query": "list pages", "backend": "lazy_fake"})
+                try:
+                    assert starting.wait(5)
+                    listed = pool.submit(registry.list_tools, auth_required=False).result(timeout=3)
+                    assert listed["tools"]
+                    info = pool.submit(registry.call_tool, "server_info", {}).result(timeout=3)
+                    assert info["structuredContent"]["name"] == "mcp4chatgpt"
+                    states = {item["id"]: item["state"] for item in manager.get_status()["downstream"]}
+                    assert states == {"lazy_fake": "starting", "lazy_other": "deferred"}
+                    other = pool.submit(registry._capability_search, {"query": "list pages", "backend": "lazy_other"})
+                    assert any(item["name"] == "lazy_other__list_pages" for item in other.result(timeout=3)["matches"])
+                finally:
+                    release.set()
+                result = search.result(timeout=5)
+            assert any(item["name"] == "lazy_fake__list_pages" for item in result["matches"])
+            states = {item["id"]: item["state"] for item in manager.get_status()["downstream"]}
+            assert states == {"lazy_fake": "running", "lazy_other": "running"}
+        finally:
+            manager.stop_all(timeout=5)
+
     def test_downstream_tool_callable_through_registry(self, tmp_path):
         """Downstream tools can be called through ToolRegistry.call_tool"""
         config_dir = _make_toml(tmp_path, {
@@ -836,6 +999,16 @@ class TestDownstreamConfig_Loading:
         status_text = json.dumps(manager.get_status())
         assert "fixture-value" not in status_text
         assert "SAMPLE_VALUE" not in status_text
+
+    def test_load_lazy_start_flag(self, tmp_path):
+        from mcp4chatgpt.downstream.config import load_downstream_configs
+        _make_toml(tmp_path, {
+            "lazy": {"enabled": True, "transport": "stdio", "command": PYTHON,
+                     "lazy_start": True},
+        })
+        configs = load_downstream_configs(tmp_path)
+        assert len(configs) == 1
+        assert configs[0].lazy_start is True
 
     def test_load_no_file(self, tmp_path):
         """No config file → empty list, no error"""

@@ -88,6 +88,7 @@ def _parse_downstream_entry(
         deny_tools=deny,
         allow_capability_targets=[str(t) for t in entry.get("allow_capability_targets", [])],
         namespace=str(entry.get("namespace", ds_id)),
+        lazy_start=bool(entry.get("lazy_start", False)),
     )
 
 

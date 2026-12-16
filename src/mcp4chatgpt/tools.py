@@ -1388,7 +1388,7 @@ class ToolRegistry:
         self.tools.update({
             "capability_search": Tool(
                 "capability_search",
-                "Search available MCP capabilities by name, description, source, backend, category, and maintained keywords.",
+                "Search available MCP capabilities by name, description, source, backend, category, and maintained keywords. To discover an integration configured for on-demand startup, specify its backend or include its name in the query (for example, backend='wps').",
                 _schema({
                     "query": {"type": "string", "minLength": 1, "maxLength": 256},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10},
@@ -1550,10 +1550,16 @@ class ToolRegistry:
             exposure=self.tool_exposure,
         )
 
-    def refresh_catalog(self) -> bool:
+    def refresh_catalog(self, *, lazy_target: str = "", lazy_query: str = "") -> bool:
         """Synchronize the capability catalog with the manager's current downstream tools."""
         if self._downstream_manager is None:
             return False
+        if isinstance(self._downstream_manager, DownstreamMCPManager) and (lazy_target or lazy_query):
+            try:
+                self._downstream_manager.activate_lazy(lazy_target, query=lazy_query)
+            except Exception as exc:
+                self.audit.log("capability_catalog_refresh", ok=False, error=str(exc))
+                return False
         with self._catalog_lock:
             try:
                 ds_tools = self._downstream_manager.get_tools()
@@ -1605,7 +1611,6 @@ class ToolRegistry:
             return True
 
     def _capability_search(self, args: dict[str, Any]) -> dict[str, Any]:
-        self.refresh_catalog()
         query = args.get("query")
         if not isinstance(query, str) or not 1 <= len(query.strip()) <= 256:
             raise ValueError("capability_query_invalid")
@@ -1613,6 +1618,7 @@ class ToolRegistry:
         if type(limit) is not int or not 1 <= limit <= 50:
             raise ValueError("capability_limit_invalid")
         filters = normalize_filters(args)
+        self.refresh_catalog(lazy_target=filters["backend"] or filters["source"] or "", lazy_query=query)
 
         with self._catalog_lock:
             version = self.catalog_version
@@ -1643,8 +1649,8 @@ class ToolRegistry:
         }
 
     def _capability_get(self, args: dict[str, Any], *, auth_required: bool = True) -> dict[str, Any]:
-        self.refresh_catalog()
         name = args.get("name")
+        self.refresh_catalog(lazy_target=name if isinstance(name, str) else "")
         with self._catalog_lock:
             if not isinstance(name, str) or name not in self._catalog_name_set:
                 raise ValueError("capability_not_found")
@@ -1664,13 +1670,13 @@ class ToolRegistry:
         return result
 
     def _capability_list(self, args: dict[str, Any]) -> dict[str, Any]:
-        self.refresh_catalog()
         limit = args.get("limit", 50)
         if type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError("capability_limit_invalid")
         filters = normalize_filters(args)
         position = 0
         cursor = args.get("cursor")
+        self.refresh_catalog(lazy_target=(filters["backend"] or filters["source"] or "") if cursor is None else "")
 
         with self._catalog_lock:
             version = self.catalog_version
@@ -1773,6 +1779,8 @@ class ToolRegistry:
         return _handler
 
     def list_tools_snapshot(self, *, auth_required: bool) -> tuple[dict[str, Any], dict[str, Any]]:
+        if self.tool_exposure == "full" and isinstance(self._downstream_manager, DownstreamMCPManager):
+            self._downstream_manager.activate_all_lazy()
         self.refresh_catalog()
         with self._catalog_lock:
             result = {"tools": [self.tools[name].definition(auth_required=auth_required)
@@ -1887,7 +1895,10 @@ class ToolRegistry:
         expected_revision = None
         revision = None
         try:
-            self.refresh_catalog()
+            lazy_target = arguments.get("name") if name == "capability_call" else name
+            if not isinstance(lazy_target, str) or (context.allowed_tools is not None and lazy_target not in context.allowed_tools) or context.capability_bindings is not None or context.expected_catalog_version is not None:
+                lazy_target = ""
+            self.refresh_catalog(lazy_target=lazy_target)
             with self._catalog_lock:
                 version = self.catalog_version
                 if context.expected_catalog_version is not None and context.expected_catalog_version != version:

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from contextlib import ExitStack
 from copy import deepcopy
 from typing import Any
 
@@ -39,6 +40,7 @@ class DownstreamMCPManager:
 
     def __init__(self) -> None:
         self._catalog_lock = threading.RLock()
+        self._start_locks: dict[str, threading.Lock] = {}
         self._clients: dict[str, StdioMCPClient | HttpMCPClient] = {}
         self._configs: dict[str, DownstreamConfig] = {}
         self._tools: dict[str, DownstreamToolInfo] = {}  # namespaced_name -> info
@@ -62,6 +64,7 @@ class DownstreamMCPManager:
 
         seen_namespaces: set[str] = set()
         for cfg in configs:
+            self._start_locks.setdefault(cfg.id, threading.Lock())
             self._configs[cfg.id] = cfg
             if not cfg.enabled:
                 self._states[cfg.id] = DownstreamState.STOPPED
@@ -95,9 +98,27 @@ class DownstreamMCPManager:
                 log.warning("downstream manager: %r has no command", cfg.id)
                 continue
 
+            if cfg.lazy_start:
+                self._states[cfg.id] = DownstreamState.DEFERRED
+                log.info("downstream manager: %r deferred until tool discovery/use", cfg.id)
+                continue
+
             self._start_one(cfg)
 
     def _start_one(self, cfg: DownstreamConfig) -> None:
+        """Start once, serializing concurrent lazy-start requests."""
+        with self._start_locks.setdefault(cfg.id, threading.Lock()):
+            existing = self._clients.get(cfg.id)
+            state = self._states.get(cfg.id)
+            retry_startup = state == DownstreamState.DEGRADED and existing is None
+            if cfg.lazy_start and state != DownstreamState.DEFERRED and not retry_startup:
+                return
+            if existing is not None and existing.is_running:
+                self._states[cfg.id] = DownstreamState.RUNNING
+                return
+            self._start_one_unlocked(cfg)
+
+    def _start_one_unlocked(self, cfg: DownstreamConfig) -> None:
         """Start a single downstream MCP. Captures errors, never raises."""
         self._states[cfg.id] = DownstreamState.STARTING
         try:
@@ -182,29 +203,64 @@ class DownstreamMCPManager:
             } | replacement
 
     def stop_all(self, timeout: float = 15.0) -> None:
-        """Stop all downstream MCP clients gracefully."""
-        for ds_id, client in list(self._clients.items()):
-            log.info("downstream manager: stopping %r", ds_id)
-            self._states[ds_id] = DownstreamState.STOPPING
-            try:
-                client.stop(timeout=timeout)
-            except Exception as exc:
-                log.warning(
-                    "downstream manager: error stopping %r: %s", ds_id, exc
-                )
-                self._states[ds_id] = DownstreamState.DEGRADED
-                self._errors[ds_id] = f"shutdown failed: {exc}"[:1000]
-            else:
-                self._states[ds_id] = DownstreamState.STOPPED
+        """Stop started downstreams; deferred ones need no process cleanup."""
+        with ExitStack() as locks:
+            for lock in self._start_locks.values():
+                locks.enter_context(lock)
+            for ds_id, client in list(self._clients.items()):
+                log.info("downstream manager: stopping %r", ds_id)
+                self._states[ds_id] = DownstreamState.STOPPING
+                try:
+                    client.stop(timeout=timeout)
+                except Exception as exc:
+                    log.warning(
+                        "downstream manager: error stopping %r: %s", ds_id, exc
+                    )
+                    self._states[ds_id] = DownstreamState.DEGRADED
+                    self._errors[ds_id] = f"shutdown failed: {exc}"[:1000]
+                else:
+                    self._states[ds_id] = DownstreamState.STOPPED
 
-        with self._catalog_lock:
-            self._clients.clear()
-            self._tools.clear()
+            for ds_id, cfg in self._configs.items():
+                if cfg.lazy_start and ds_id not in self._clients:
+                    self._states[ds_id] = DownstreamState.STOPPED
+
+            with self._catalog_lock:
+                self._clients.clear()
+                self._tools.clear()
 
     # ── Tool aggregation ────────────────────────────────────────
 
-    def get_tools(self) -> list[DownstreamToolInfo]:
-        """Return all registered downstream tools."""
+    def activate_lazy(self, target: str = "", *, query: str = "") -> None:
+        """Activate only an explicitly targeted deferred integration."""
+        import re
+
+        target = target.strip().casefold()
+        query = query.casefold()
+        for cfg in self._configs.values():
+            if not cfg.enabled or not cfg.lazy_start:
+                continue
+            ids = (cfg.id.casefold(), cfg.namespace.casefold())
+            matched = any(target in (key, "downstream:" + key) or target.startswith(key + _NS_SEP) for key in ids)
+            if not target and query:
+                matched = any(re.search(r"(?<![a-z0-9])" + re.escape(key) + r"(?![a-z0-9])", query) for key in ids)
+            if matched:
+                self._start_one(cfg)
+
+    def activate_all_lazy(self) -> None:
+        for cfg in self._configs.values():
+            if cfg.enabled and cfg.lazy_start:
+                self._start_one(cfg)
+
+    def get_tools(self, *, start_lazy: bool = False) -> list[DownstreamToolInfo]:
+        """Return registered tools, optionally starting deferred integrations.
+
+        The default is deliberately non-starting so process startup and health
+        reporting never launch lazy children. Tool-catalog requests opt in.
+        """
+        if start_lazy:
+            self.activate_all_lazy()
+
         with self._catalog_lock:
             for ds_id, client in self._clients.items():
                 try:
@@ -230,6 +286,7 @@ class DownstreamMCPManager:
         Returns the raw MCP result from the downstream server.
         Raises StdioMCPClientError on failure.
         """
+        self.activate_lazy(namespaced_name)
         self.get_tools()
         with self._catalog_lock:
             info = self._tools.get(namespaced_name)

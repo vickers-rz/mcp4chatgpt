@@ -15,6 +15,7 @@ class DownstreamState(enum.Enum):
     DEGRADED = "degraded"
     FAILED = "failed"
     STOPPING = "stopping"
+    DEFERRED = "deferred"
 
 
 @dataclass
@@ -36,6 +37,7 @@ class DownstreamConfig:
     deny_tools: list[str] | None = None    # None = deny none
     allow_capability_targets: list[str] | None = None
     namespace: str = ""  # defaults to id if empty
+    lazy_start: bool = False  # start only when the tool catalog is requested
 
     def __post_init__(self) -> None:
         if not self.id:
