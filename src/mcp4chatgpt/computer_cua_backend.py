@@ -434,24 +434,34 @@ def _extract_marked_result(result: dict[str, Any]) -> Any:
 
 
 def _map_tool_error(result: dict[str, Any], *, effectful: bool) -> CUABackendError:
-    # An upstream error may be raised during post-action observation or cleanup.
-    # Its wording cannot prove that a dispatched write never happened.
-    if effectful:
-        return CUABackendError("cua_operation_failed", "outcome_unknown")
-    texts = "\n".join(
+    text_blocks = [
         str(item.get("text", ""))
         for item in (result.get("content") or [])
-        if isinstance(item, dict) and item.get("type") == "text"
-    )
-    lowered = texts.lower()
+        if isinstance(item, dict)
+        and item.get("type") == "text"
+        and not str(item.get("text", "")).lstrip().startswith("## Computer Use")
+    ]
+    lowered = "\n".join(text_blocks).lower()
+    # A native pipe startup failure proves Sky never executed the request,
+    # even on effectful operations, so auto mode can safely fall back.
+    if "sky computer use native pipe startup failed" in lowered:
+        return CUABackendError(
+            "cua_transport_unavailable",
+            "not_started",
+            fallback_allowed=True,
+        )
+    # Any other upstream error may be raised during post-action observation or
+    # cleanup. Its wording cannot prove that a dispatched write never happened.
+    if effectful:
+        return CUABackendError("cua_operation_failed", "outcome_unknown")
     if "__mcp4_app_not_running__" in lowered:
         return CUABackendError("app_not_running", fallback_allowed=True)
     if "approval" in lowered or "permission request" in lowered or "declin" in lowered:
         return CUABackendError("cua_approval_required", fallback_allowed=False)
     return CUABackendError(
         "cua_operation_failed",
-        "outcome_unknown" if effectful else "not_started",
-        fallback_allowed=not effectful,
+        "not_started",
+        fallback_allowed=True,
     )
 
 

@@ -512,3 +512,56 @@ def test_cua_request_deadline_includes_serial_lock_wait(monkeypatch):
     thread.join()
     assert elapsed < .15
     assert error.value.effect == "not_started"
+
+
+def test_map_tool_error_falls_back_on_pipe_startup_failure_and_ignores_docs() -> None:
+    result = {
+        "isError": True,
+        "content": [
+            {"type": "text", "text": "Sky Computer Use native pipe startup failed"},
+            {
+                "type": "text",
+                "text": "## Computer Use\n\nPermission request approval declined docs example.",
+            },
+        ],
+    }
+    err_read = computer_cua_backend._map_tool_error(result, effectful=False)
+    assert err_read.code == "cua_transport_unavailable"
+    assert err_read.effect == "not_started"
+    assert err_read.fallback_allowed is True
+
+    err_write = computer_cua_backend._map_tool_error(result, effectful=True)
+    assert err_write.code == "cua_transport_unavailable"
+    assert err_write.effect == "not_started"
+    assert err_write.fallback_allowed is True
+
+    # Real approval errors outside the docs block still fail closed.
+    approval_err = computer_cua_backend._map_tool_error(
+        {"isError": True, "content": [{"type": "text", "text": "User declined approval"}]},
+        effectful=False,
+    )
+    assert approval_err.code == "cua_approval_required"
+    assert approval_err.fallback_allowed is False
+
+    # Other effectful errors remain conservative outcome_unknown.
+    other_write = computer_cua_backend._map_tool_error(
+        {"isError": True, "content": [{"type": "text", "text": "element disappeared"}]},
+        effectful=True,
+    )
+    assert other_write.code == "cua_operation_failed"
+    assert other_write.effect == "outcome_unknown"
+    assert other_write.fallback_allowed is False
+
+    # Docs block containing "approval" must not mask a generic non-effectful error.
+    generic_with_docs = computer_cua_backend._map_tool_error(
+        {
+            "isError": True,
+            "content": [
+                {"type": "text", "text": "temporary failure"},
+                {"type": "text", "text": "## Computer Use\nDo not decline approval prompts."},
+            ],
+        },
+        effectful=False,
+    )
+    assert generic_with_docs.code == "cua_operation_failed"
+    assert generic_with_docs.fallback_allowed is True
