@@ -266,3 +266,128 @@ def collect_dashboard(
         },
     }
     return snapshot
+
+
+def _task_validation_label(task: dict[str, Any]) -> str:
+    if task.get("inspect_error"):
+        return "inspect_error"
+    validation = task.get("validation")
+    if not validation:
+        return "not_validated"
+    if (
+        task.get("validation_current") is False
+        or (isinstance(validation, dict) and (
+            validation.get("current") is False
+            or validation.get("valid") is False
+            or validation.get("stale") is True
+        ))
+    ):
+        return "stale"
+    if (
+        task.get("validation_current") is True
+        or (isinstance(validation, dict) and (
+            validation.get("passed") is True
+            or validation.get("ok") is True
+            or validation.get("exit_code") == 0
+        ))
+    ):
+        return "valid"
+    if isinstance(validation, dict) and (validation.get("passed") is False or validation.get("ok") is False):
+        return "failed"
+    return "recorded"
+
+
+def _truncate_line(text: str, limit: int = 240) -> str:
+    compact = " ".join(text.split())
+    if len(compact) <= limit:
+        return compact
+    return compact[: limit - 1] + "…"
+
+
+def format_dashboard_summary(snapshot: dict[str, Any]) -> str:
+    """Render a concise plain-text summary for model/CLI content while structuredContent carries full JSON."""
+    service = snapshot.get("service") or {}
+    catalog = service.get("tool_catalog") or {}
+    caller = snapshot.get("caller") or {}
+    ext = snapshot.get("chrome_extension") or {}
+    comp = service.get("computer") or {}
+
+    svc_name = service.get("name") or "mcp4chatgpt"
+    svc_ver = service.get("version") or "?"
+    instance = service.get("server_instance_id") or "n/a"
+    lines = [f"MCP4ChatGPT Status ({svc_name} v{svc_ver}, instance={instance})"]
+
+    principal = caller.get("principal") or "unknown"
+    profile = caller.get("profile") or "full"
+    exposure = catalog.get("exposure") or "unknown"
+    listed = catalog.get("listed_count")
+    total = catalog.get("capability_count")
+    cat_counts = f"{listed}/{total}" if listed is not None and total is not None else f"{total or '?'}"
+    lines.append(f"Caller: {principal} (profile={profile}) | Catalog: {exposure} ({cat_counts} listed)")
+
+    if ext.get("connected"):
+        ext_ver = ext.get("version")
+        ext_desc = f"connected (v{ext_ver})" if ext_ver else "connected"
+    else:
+        ext_desc = "disconnected"
+    lines.append(
+        f"Chrome bridge: {ext_desc} | Computer: {comp.get('mode') or 'off'} ({comp.get('backend') or 'native'})"
+    )
+
+    downstream = snapshot.get("downstream") or []
+    if not downstream:
+        lines.append("Downstream MCP: none")
+    else:
+        parts: list[str] = []
+        for item in downstream:
+            ds_id = item.get("id") or item.get("name") or "unknown"
+            ds_state = item.get("state") or "unknown"
+            ds_tools = item.get("tool_count", 0)
+            ds_err = item.get("last_error") or item.get("catalog_error")
+            suffix = f", err={_truncate_line(str(ds_err), 80)}" if ds_err else ""
+            parts.append(f"{ds_id}={ds_state}({ds_tools} tools{suffix})")
+        lines.append(f"Downstream MCP ({len(downstream)}): " + "; ".join(parts))
+
+    tasks = snapshot.get("coding_tasks") or []
+    if not tasks:
+        lines.append("Coding tasks: 0 visible")
+    else:
+        lines.append(f"Coding tasks ({len(tasks)} visible):")
+        for task in tasks[:8]:
+            t_id = task.get("task_id") or "unknown"
+            t_state = task.get("state") or "unknown"
+            lines.append(f"  - {t_id}: state={t_state}, validation={_task_validation_label(task)}")
+        if len(tasks) > 8:
+            lines.append(f"  - … (+{len(tasks) - 8} more)")
+
+    jobs = snapshot.get("jobs") or []
+    if not jobs:
+        lines.append("Local jobs: 0 visible")
+    else:
+        lines.append(f"Local jobs ({len(jobs)} visible):")
+        for job in jobs[:8]:
+            j_id = job.get("job_id") or "unknown"
+            op_id = job.get("operation_id") or "n/a"
+            j_state = job.get("state") or "unknown"
+            orphan = " [orphaned]" if job.get("orphaned") else ""
+            lines.append(f"  - {j_id} ({op_id}): state={j_state}{orphan}")
+        if len(jobs) > 8:
+            lines.append(f"  - … (+{len(jobs) - 8} more)")
+
+    selected_logs = snapshot.get("selected_job_logs")
+    if isinstance(selected_logs, dict):
+        log_job_id = selected_logs.get("job_id") or "selected"
+        lines.append(f"Selected job logs ({log_job_id}, redacted):")
+        for stream in ("stdout", "stderr"):
+            chunk = selected_logs.get(stream)
+            raw_text = chunk.get("text", "") if isinstance(chunk, dict) else (chunk if isinstance(chunk, str) else "")
+            safe_text = redact(raw_text) if raw_text else ""
+            if safe_text.strip():
+                lines.append(f"  {stream}: {_truncate_line(safe_text, 240)}")
+
+    errors = snapshot.get("errors") or {}
+    if errors:
+        err_summary = "; ".join(f"{k}={_truncate_line( redact(str(v)), 120)}" for k, v in errors.items())
+        lines.append(f"Errors: {err_summary}")
+
+    return "\n".join(lines)

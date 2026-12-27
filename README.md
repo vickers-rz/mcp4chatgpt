@@ -194,21 +194,21 @@ loopback bypass (`MCP_LOCAL_AUTH_DISABLED=1`) is rejected when combined with
 
 ### Local desktop setup
 
-Open this checkout as a trusted project in the Antigravity App and select
-**This computer**. The [workspace plugin](.agents/plugins/mcp4chatgpt)
-connects to the running service at `http://127.0.0.1:8766/mcp` using
+The [local loopback plugin](deploy/antigravity/mcp4chatgpt) is an opt-in
+install packaged outside `.agents/plugins/` so opening this repository never
+shadows your configured global plugin credentials. It connects to the running
+service at `http://127.0.0.1:8766/mcp` using
 `Authorization: Bearer ${MCP4CHATGPT_TOKEN}` supplied through the plugin setup
 dialog.
 
 1. Provision a dedicated token (such as `antigravity-local`) in
    `MCP_STATIC_CLIENTS` and map it to `antigravity` in
    `MCP_STATIC_CLIENT_PROFILES`.
-2. Run `curl -fsS http://127.0.0.1:8766/health` to check the service and
-   `agy plugin validate .agents/plugins/mcp4chatgpt --strict` to validate the
-   package.
-3. If the plugin does not appear in the mention menu, run
-   `agy plugin install .agents/plugins/mcp4chatgpt`, then enable
-   **MCP4ChatGPT** under **Plugins > Installed** and enter the token.
+2. Run `curl -fsS http://127.0.0.1:8766/health` to check the service, then
+   validate and install the package:
+   `agy plugin validate deploy/antigravity/mcp4chatgpt --strict` and
+   `agy plugin install deploy/antigravity/mcp4chatgpt`.
+3. Enable **MCP4ChatGPT** under **Plugins > Installed** and enter the token.
 
 To verify a call from the Antigravity App:
 

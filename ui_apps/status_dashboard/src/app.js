@@ -192,6 +192,8 @@ async function fetchDashboard(extraArgs) {
   const args = {};
   const trimmedCwd = cwdFilter.trim();
   if (trimmedCwd) args.cwd = trimmedCwd;
+  if (selectedTaskId) args.task_id = selectedTaskId;
+  if (selectedJobId) args.job_id = selectedJobId;
   if (extraArgs && typeof extraArgs === 'object') {
     Object.assign(args, extraArgs);
   }
@@ -490,50 +492,75 @@ function renderJobsSection(data) {
   return el('section', {className: 'section'}, ...children);
 }
 
-function render() {
-  if (!root) return;
-  const cwdInput = el('input', {
+let titleGroupEl = null;
+let cwdInputEl = null;
+let refreshBtnEl = null;
+let bodyEl = null;
+
+function ensureShell() {
+  if (!root || bodyEl) return;
+  titleGroupEl = el('div', {className: 'title-group'});
+  const cwdLabelEl = el(
+    'label',
+    {for: 'cwd-filter-input', className: 'sr-only'},
+    'Workspace cwd filter',
+  );
+  cwdInputEl = el('input', {
+    id: 'cwd-filter-input',
     type: 'text',
     placeholder: 'Workspace cwd filter (optional)',
-    'aria-label': 'Workspace cwd filter',
     value: cwdFilter,
     onInput: (event) => {
       cwdFilter = event.target.value;
     },
     onKeydown: (event) => {
-      if (event.key === 'Enter' && hostCaps?.serverTools && !loading) {
-        fetchDashboard();
+      if (event.key === 'Enter') {
+        if (event.isComposing || event.keyCode === 229) return;
+        event.preventDefault();
+        if (hostCaps?.serverTools && !loading) {
+          fetchDashboard();
+        }
       }
     },
   });
+  refreshBtnEl = el(
+    'button',
+    {
+      type: 'button',
+      hidden: true,
+      onClick: () => fetchDashboard(),
+    },
+    'Refresh',
+  );
+  const controlsEl = el('div', {className: 'controls'}, cwdLabelEl, cwdInputEl, refreshBtnEl);
+  const topbarEl = el('header', {className: 'topbar'}, titleGroupEl, controlsEl);
+  bodyEl = el('div', {className: 'dashboard-body'});
+  root.replaceChildren(el('main', {className: 'dashboard'}, topbarEl, bodyEl));
+}
 
-  const controls = el('div', {className: 'controls'}, cwdInput);
-  if (hostCaps?.serverTools) {
-    controls.appendChild(
-      el(
-        'button',
-        {type: 'button', disabled: loading, onClick: () => fetchDashboard()},
-        loading ? 'Refreshing…' : 'Refresh',
-      ),
-    );
-  }
+function render() {
+  if (!root) return;
+  ensureShell();
 
-  const topbar = el(
-    'header',
-    {className: 'topbar'},
-    el(
-      'div',
-      {className: 'title-group'},
-      el('h1', null, 'MCP4ChatGPT Status & Tasks'),
-      badge('Read-only', 'info'),
-      snapshot?.fetched_at
-        ? el('span', {className: 'meta-line'}, `Updated ${formatTime(snapshot.fetched_at)}`)
-        : null,
-    ),
-    controls,
+  titleGroupEl.replaceChildren(
+    el('h1', null, 'MCP4ChatGPT Status & Tasks'),
+    badge('Read-only', 'info'),
+    snapshot?.fetched_at
+      ? el('span', {className: 'meta-line'}, `Updated ${formatTime(snapshot.fetched_at)}`)
+      : null,
   );
 
-  const nodes = [topbar];
+  if (cwdInputEl && document.activeElement !== cwdInputEl && cwdInputEl.value !== cwdFilter) {
+    cwdInputEl.value = cwdFilter;
+  }
+
+  if (refreshBtnEl) {
+    refreshBtnEl.hidden = !hostCaps?.serverTools;
+    refreshBtnEl.disabled = loading;
+    refreshBtnEl.textContent = loading ? 'Refreshing…' : 'Refresh';
+  }
+
+  const nodes = [];
 
   if (lastError) {
     const prefix = snapshot?.fetched_at
@@ -575,21 +602,20 @@ function render() {
     );
   }
 
-  root.replaceChildren(el('main', {className: 'dashboard'}, ...nodes));
+  bodyEl.replaceChildren(...nodes);
 }
 
 const app = new App({name: 'MCP4ChatGPT Status Dashboard', version: '0.3.0'}, {});
 
 // Register lifecycle handlers before connect() so no initial notification is missed.
 app.ontoolinput = ({arguments: args}) => {
-  if (args && typeof args.cwd === 'string') {
-    cwdFilter = args.cwd;
-  }
-  if (args && typeof args.task_id === 'string') {
-    selectedTaskId = args.task_id;
-  }
-  if (args && typeof args.job_id === 'string') {
-    selectedJobId = args.job_id;
+  cwdFilter = typeof args?.cwd === 'string' ? args.cwd : '';
+  selectedTaskId = typeof args?.task_id === 'string' ? args.task_id : null;
+  selectedJobId = typeof args?.job_id === 'string' ? args.job_id : null;
+  actionMessage = null;
+  lastError = null;
+  if (cwdInputEl && (document.activeElement !== cwdInputEl || !document.hasFocus())) {
+    cwdInputEl.value = cwdFilter;
   }
   loading = true;
   render();

@@ -344,6 +344,14 @@ def test_status_dashboard_ui_resource_scoping_staleness_and_rollback(tmp_path):
         "static-mcp:alice",
     )
     assert alice_dash["content"][0]["type"] == "text"
+    summary_text = alice_dash["content"][0]["text"]
+    assert "MCP4ChatGPT Status (" in summary_text
+    assert "Caller: static-mcp:alice (profile=full)" in summary_text
+    assert "dash-task: state=" in summary_text
+    assert "validation=stale" in summary_text
+    assert "supersecret12345" not in summary_text
+    assert "[REDACTED]" in summary_text
+    assert not summary_text.lstrip().startswith("{")
     alice_data = alice_dash["structuredContent"]
     assert alice_data["caller"] == {"principal": "static-mcp:alice", "profile": "full"}
     assert any(item["job_id"] == job_id for item in alice_data["jobs"])

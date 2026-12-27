@@ -2144,13 +2144,24 @@ class ToolRegistry:
                         "listed_count": len(self._all_listed_names),
                         "catalog_version": self.catalog_version,
                     }
-                result = dashboard_ops.collect_dashboard(
+                snapshot = dashboard_ops.collect_dashboard(
                     self.config,
                     arguments or {},
                     client_id,
                     downstream_manager=self._downstream_manager,
                     server_instance_id=self.server_instance_id,
                     tool_catalog=tool_catalog,
+                )
+                result = RawMCPToolResult(
+                    {
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": dashboard_ops.format_dashboard_summary(snapshot),
+                            }
+                        ],
+                        "structuredContent": snapshot,
+                    }
                 )
             else:
                 result = (tool.handler(self.config, arguments or {}, client_id)
