@@ -276,8 +276,8 @@ def _ok(result: Any) -> dict[str, Any]:
     return {"content": [{"type": "text", "text": text}], "structuredContent": structured_content}
 
 
-def _local_expose_file(config: Config, args: dict[str, Any]) -> RawMCPToolResult:
-    _record, result = file_resources.expose(config, args["path"])
+def _local_expose_file(config: Config, args: dict[str, Any], client_id: str = "") -> RawMCPToolResult:
+    _record, result = file_resources.expose(config, args["path"], client_id=client_id)
     return RawMCPToolResult(result)
 
 
@@ -497,6 +497,7 @@ def build_tools(*, computer_mode: str = "off", ui_apps_enabled: bool = True) -> 
             "Expose one allowed local file as an MCP resource_link so the client can read the original file bytes through resources/read. Use this for PDF, Word, Excel, images, archives, or any other file that should be analyzed directly by the client/model.",
             _schema({"path": {"type": "string"}}, ["path"]),
             _local_expose_file,
+            needs_client_id=True,
         ),
         Tool(
             "local_write_file",
@@ -1052,15 +1053,60 @@ def build_tools(*, computer_mode: str = "off", ui_apps_enabled: bool = True) -> 
         Tool("web_map", "Map URLs from a website via Firecrawl.", _schema({"url": {"type": "string"}, "limit": {"type": "integer", "default": 100}}, ["url"]), lambda c, a: web_ops.map_site(c, a["url"], int(a.get("limit", 100)))),
         Tool("web_extract", "Extract structured data from URLs via Firecrawl.", _schema({"urls": {"type": "array", "items": {"type": "string"}}, "prompt": {"type": "string"}, "schema": {"type": "object"}}, ["urls"]), lambda c, a: web_ops.extract(c, a["urls"], a.get("prompt"), a.get("schema"))),
         Tool("web_interact", "Interact with a web page via Firecrawl.", _schema({"url": {"type": "string"}, "prompt": {"type": "string"}, "actions": {"type": "array", "items": {"type": "object"}}}, ["url"]), lambda c, a: web_ops.interact(c, a["url"], a.get("prompt"), a.get("actions"))),
-        Tool("web_add_to_knowledge", "Scrape a URL and add its markdown to the local knowledge store.", _schema({"url": {"type": "string"}, "title": {"type": "string"}}, ["url"]), _web_add_to_knowledge),
-        Tool("knowledge_add_source", "Add a local file or supplied text to the knowledge store.", _schema({"path": {"type": "string"}, "title": {"type": "string"}, "text": {"type": "string"}, "url": {"type": "string"}, "metadata": {"type": "object"}}), lambda c, a: knowledge_ops.add_source(c, path=a.get("path"), title=a.get("title"), text=a.get("text"), url=a.get("url"), metadata=a.get("metadata"))),
-        Tool("knowledge_list_sources", "List knowledge sources.", _schema({}), lambda c, a: knowledge_ops.list_sources(c)),
-        Tool("knowledge_search", "Search source-grounded local knowledge chunks.", _schema({"query": {"type": "string"}, "limit": {"type": "integer", "default": 8}}, ["query"]), lambda c, a: knowledge_ops.search(c, a["query"], int(a.get("limit", 8)))),
-        Tool("knowledge_fetch", "Fetch a full source or one source chunk.", _schema({"source_id": {"type": "string"}, "chunk_id": {"type": "string"}, "max_chars": {"type": "integer", "default": 12000}}, ["source_id"]), lambda c, a: knowledge_ops.fetch(c, a["source_id"], a.get("chunk_id"), int(a.get("max_chars", 12000)))),
-        Tool("knowledge_summarize", "Generate a source-grounded Markdown summary.", _schema({"source_id": {"type": "string"}, "max_points": {"type": "integer", "default": 8}}, ["source_id"]), lambda c, a: knowledge_ops.summarize(c, a["source_id"], int(a.get("max_points", 8)))),
-        Tool("knowledge_study_guide", "Generate a simple study guide from a source.", _schema({"source_id": {"type": "string"}}, ["source_id"]), lambda c, a: knowledge_ops.study_guide(c, a["source_id"])),
-        Tool("knowledge_quiz", "Generate quiz items from a source.", _schema({"source_id": {"type": "string"}, "count": {"type": "integer", "default": 5}}, ["source_id"]), lambda c, a: knowledge_ops.quiz(c, a["source_id"], int(a.get("count", 5)))),
-        Tool("knowledge_flashcards", "Generate flashcards from a source.", _schema({"source_id": {"type": "string"}, "count": {"type": "integer", "default": 10}}, ["source_id"]), lambda c, a: knowledge_ops.flashcards(c, a["source_id"], int(a.get("count", 10)))),
+        Tool(
+            "web_add_to_knowledge",
+            "Use when scraping a public URL via Firecrawl and ingesting its Markdown into the local knowledge store in one step. Do not use for pages requiring a logged-in local Chrome session (use read_webpage then knowledge_add_source instead).",
+            _schema({"url": {"type": "string"}, "title": {"type": "string"}}, ["url"]),
+            _web_add_to_knowledge,
+        ),
+        Tool(
+            "knowledge_add_source",
+            "Use when adding an allowed local file or supplied text/notes as a persistent source in the local knowledge store. Re-adding identical content updates the deterministic source_id.",
+            _schema({"path": {"type": "string"}, "title": {"type": "string"}, "text": {"type": "string"}, "url": {"type": "string"}, "metadata": {"type": "object"}}),
+            lambda c, a: knowledge_ops.add_source(c, path=a.get("path"), title=a.get("title"), text=a.get("text"), url=a.get("url"), metadata=a.get("metadata")),
+        ),
+        Tool(
+            "knowledge_list_sources",
+            "Use when listing all ingested knowledge sources (source_id, title, origin path/URL, and chunk count) in the local knowledge store. Read-only; call knowledge_fetch to read source text.",
+            _schema({}),
+            lambda c, a: knowledge_ops.list_sources(c),
+        ),
+        Tool(
+            "knowledge_search",
+            "Use when searching source-grounded local knowledge chunks by keyword query. Do not use for live internet search (use search_web) or versioned webpage snapshots (use web_archive_search).",
+            _schema({"query": {"type": "string"}, "limit": {"type": "integer", "default": 8}}, ["query"]),
+            lambda c, a: knowledge_ops.search(c, a["query"], int(a.get("limit", 8))),
+        ),
+        Tool(
+            "knowledge_fetch",
+            "Use when fetching full source text or one specific chunk from the local knowledge store by source_id (and optional chunk_id) returned by knowledge_list_sources or knowledge_search.",
+            _schema({"source_id": {"type": "string"}, "chunk_id": {"type": "string"}, "max_chars": {"type": "integer", "default": 12000}}, ["source_id"]),
+            lambda c, a: knowledge_ops.fetch(c, a["source_id"], a.get("chunk_id"), int(a.get("max_chars", 12000))),
+        ),
+        Tool(
+            "knowledge_summarize",
+            "Use when generating a concise, source-grounded Markdown summary of an ingested local knowledge source by source_id.",
+            _schema({"source_id": {"type": "string"}, "max_points": {"type": "integer", "default": 8}}, ["source_id"]),
+            lambda c, a: knowledge_ops.summarize(c, a["source_id"], int(a.get("max_points", 8))),
+        ),
+        Tool(
+            "knowledge_study_guide",
+            "Use when generating a structured study guide from an ingested local knowledge source by source_id.",
+            _schema({"source_id": {"type": "string"}}, ["source_id"]),
+            lambda c, a: knowledge_ops.study_guide(c, a["source_id"]),
+        ),
+        Tool(
+            "knowledge_quiz",
+            "Use when generating review quiz items from an ingested local knowledge source by source_id.",
+            _schema({"source_id": {"type": "string"}, "count": {"type": "integer", "default": 5}}, ["source_id"]),
+            lambda c, a: knowledge_ops.quiz(c, a["source_id"], int(a.get("count", 5))),
+        ),
+        Tool(
+            "knowledge_flashcards",
+            "Use when generating study flashcards from an ingested local knowledge source by source_id.",
+            _schema({"source_id": {"type": "string"}, "count": {"type": "integer", "default": 10}}, ["source_id"]),
+            lambda c, a: knowledge_ops.flashcards(c, a["source_id"], int(a.get("count", 10))),
+        ),
         # ------------------------------------------------------------------ #
         # Browser Extension Tools (ext_*)                                     #
         # Requires the MCP4ChatGPT Chrome extension to be installed and        #
@@ -1870,9 +1916,18 @@ class ToolRegistry:
     def list_tools(self, *, auth_required: bool, client_id: str = "") -> dict[str, Any]:
         return self.list_tools_snapshot(auth_required=auth_required, client_id=client_id)[0]
 
-    def list_tool_resources(self) -> dict[str, Any]:
+    def _skill_allowed_for(self, profile_allowed: frozenset[str] | None) -> bool:
+        return profile_allowed is None or {"read_webpage", "search_web"} <= profile_allowed
+
+    def list_tool_resources(self, *, client_id: str = "") -> dict[str, Any]:
+        profile_allowed = self.allowed_tools_for_client(client_id)
         self.refresh_catalog()
         with self._catalog_lock:
+            visible_names = [
+                name
+                for name in sorted(self._catalog_names)
+                if profile_allowed is None or name in profile_allowed
+            ]
             tool_resources = [
                 {
                     "uri": f"mcp4chatgpt://tools/{name}",
@@ -1883,30 +1938,57 @@ class ToolRegistry:
                     "description": self.tools[name].description,
                     "mimeType": "application/json",
                 }
-                for name in sorted(self._catalog_names)
+                for name in visible_names
             ]
+        skill_entries = (
+            skill_resources.list_resources()
+            if self._skill_allowed_for(profile_allowed)
+            else []
+        )
+        ui_entries = (
+            ui_resources.list_resources(enabled=self.ui_apps_enabled)
+            if (profile_allowed is None or "status_dashboard" in profile_allowed)
+            else []
+        )
+        file_entries = (
+            file_resources.list_resources(client_id=client_id)
+            if (profile_allowed is None or "local_expose_file" in profile_allowed)
+            else []
+        )
         return {
             "resources": (
                 tool_resources
-                + skill_resources.list_resources()
-                + ui_resources.list_resources(enabled=self.ui_apps_enabled)
-                + file_resources.list_resources()
+                + skill_entries
+                + ui_entries
+                + file_entries
             )
         }
 
-    def list_skills(self, cursor: str | None = None) -> dict[str, Any]:
-        return skill_resources.list_skills(cursor)
+    def list_skills(self, cursor: str | None = None, *, client_id: str = "") -> dict[str, Any]:
+        result = skill_resources.list_skills(cursor)
+        if not self._skill_allowed_for(self.allowed_tools_for_client(client_id)):
+            return {"skills": []}
+        return result
 
-    def get_skill(self, uri: str) -> dict[str, Any]:
+    def get_skill(self, uri: str, *, client_id: str = "") -> dict[str, Any]:
+        if not self._skill_allowed_for(self.allowed_tools_for_client(client_id)):
+            raise ValueError("capability_not_allowed")
         return skill_resources.get_skill(uri)
 
-    def read_tool_resource(self, uri: str, *, auth_required: bool) -> dict[str, Any]:
+    def read_tool_resource(self, uri: str, *, auth_required: bool, client_id: str = "") -> dict[str, Any]:
+        profile_allowed = self.allowed_tools_for_client(client_id)
         if skill_resources.is_skill_resource_uri(uri):
+            if not self._skill_allowed_for(profile_allowed):
+                raise ValueError("capability_not_allowed")
             return skill_resources.read_resource(uri)
         if ui_resources.is_ui_resource_uri(uri):
+            if profile_allowed is not None and "status_dashboard" not in profile_allowed:
+                raise ValueError("capability_not_allowed")
             return ui_resources.read_resource(uri, enabled=self.ui_apps_enabled)
         if file_resources.is_file_resource_uri(uri):
-            return file_resources.read_resource(self.config, uri)
+            if profile_allowed is not None and "local_expose_file" not in profile_allowed:
+                raise ValueError("capability_not_allowed")
+            return file_resources.read_resource(self.config, uri, client_id=client_id)
         self.refresh_catalog()
         prefix = "mcp4chatgpt://tools/"
         if uri.startswith(prefix):
@@ -1918,6 +2000,8 @@ class ToolRegistry:
         with self._catalog_lock:
             if name not in self._catalog_name_set:
                 raise ValueError(f"Unknown tool resource: {uri}")
+            if profile_allowed is not None and name not in profile_allowed:
+                raise ValueError("capability_not_allowed")
             definition = self.tools[name].definition(
                 auth_required=auth_required,
                 ui_apps_enabled=self.ui_apps_enabled,

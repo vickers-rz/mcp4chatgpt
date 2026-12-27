@@ -656,11 +656,12 @@ class Handler(BaseHTTPRequestHandler):
             elif method == "tools/list":
                 result = listed_snapshot
             elif method == "resources/list":
-                result = self.server.registry.list_tool_resources()
+                result = self.server.registry.list_tool_resources(client_id=client_id)
             elif method == "resources/read":
                 result = self.server.registry.read_tool_resource(
                     str(params.get("uri", "")),
                     auth_required=descriptor_auth_required,
+                    client_id=client_id,
                 )
             elif method == "prompts/list":
                 result = {"prompts": []}
@@ -668,12 +669,12 @@ class Handler(BaseHTTPRequestHandler):
                 cursor = params.get("cursor")
                 if cursor is not None and not isinstance(cursor, str):
                     raise ValueError("skills/list cursor must be a string when provided.")
-                result = self.server.registry.list_skills(cursor)
+                result = self.server.registry.list_skills(cursor, client_id=client_id)
             elif method == "skills/get":
                 uri = params.get("uri")
                 if not isinstance(uri, str) or not uri:
                     raise ValueError("skills/get uri must be a non-empty string.")
-                result = self.server.registry.get_skill(uri)
+                result = self.server.registry.get_skill(uri, client_id=client_id)
             elif method == "tools/call":
                 result = self.server.registry.call_tool(params.get("name", ""), params.get("arguments", {}), client_id)
             else:

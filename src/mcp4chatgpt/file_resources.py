@@ -31,6 +31,7 @@ class FileResource:
     size: int
     mtime_ns: int
     sha256: str
+    principal_id: str = ""
 
     @property
     def uri(self) -> str:
@@ -53,7 +54,7 @@ class FileResource:
 
 
 _BY_TOKEN: dict[str, FileResource] = {}
-_BY_IDENTITY: dict[tuple[str, int, int, str], str] = {}
+_BY_IDENTITY: dict[tuple[str, str, int, int, str], str] = {}
 
 
 def _sha256_file(path: Path) -> str:
@@ -69,13 +70,14 @@ def _mime_type(path: Path) -> str:
     return guessed or "application/octet-stream"
 
 
-def expose(config: Config, path: str) -> tuple[FileResource, dict[str, Any]]:
+def expose(config: Config, path: str, *, client_id: str = "") -> tuple[FileResource, dict[str, Any]]:
+    owner = str(client_id or "")
     target = resolve_allowed_path(path, config.allowed_roots, must_exist=True)
     if not target.is_file():
         raise ValueError(f"Not a file: {target}")
     stat = target.stat()
     digest = _sha256_file(target)
-    identity = (str(target), stat.st_mtime_ns, stat.st_size, digest)
+    identity = (owner, str(target), stat.st_mtime_ns, stat.st_size, digest)
     token = hashlib.sha256("\n".join(map(str, identity)).encode("utf-8")).hexdigest()[:32]
     record = FileResource(
         token=token,
@@ -85,6 +87,7 @@ def expose(config: Config, path: str) -> tuple[FileResource, dict[str, Any]]:
         size=stat.st_size,
         mtime_ns=stat.st_mtime_ns,
         sha256=digest,
+        principal_id=owner,
     )
     with _LOCK:
         existing = _BY_IDENTITY.get(identity)
@@ -118,14 +121,15 @@ def expose(config: Config, path: str) -> tuple[FileResource, dict[str, Any]]:
     return record, result
 
 
-def list_resources() -> list[dict[str, Any]]:
+def list_resources(*, client_id: str = "") -> list[dict[str, Any]]:
+    owner = str(client_id or "")
     with _LOCK:
         stale = [token for token, record in _BY_TOKEN.items() if not record.path.is_file()]
         for token in stale:
             record = _BY_TOKEN.pop(token)
-            identity = (str(record.path), record.mtime_ns, record.size, record.sha256)
+            identity = (record.principal_id, str(record.path), record.mtime_ns, record.size, record.sha256)
             _BY_IDENTITY.pop(identity, None)
-        records = list(_BY_TOKEN.values())
+        records = [record for record in _BY_TOKEN.values() if record.principal_id == owner]
     records.sort(key=lambda item: item.name.lower())
     return [record.descriptor() for record in records]
 
@@ -143,8 +147,10 @@ def _lookup(uri: str) -> FileResource:
     return record
 
 
-def read_resource(config: Config, uri: str) -> dict[str, Any]:
+def read_resource(config: Config, uri: str, *, client_id: str = "") -> dict[str, Any]:
     record = _lookup(uri)
+    if record.principal_id != str(client_id or ""):
+        raise ValueError("File resource is no longer registered; expose the file again.")
     target = resolve_allowed_path(str(record.path), config.allowed_roots, must_exist=True)
     if not target.is_file():
         raise ValueError(f"Not a file: {target}")

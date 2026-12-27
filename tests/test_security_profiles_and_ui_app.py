@@ -368,3 +368,141 @@ def test_status_dashboard_ui_resource_scoping_staleness_and_rollback(tmp_path):
     assert ui_resources.STATUS_DASHBOARD_URI not in disabled_resources
     with pytest.raises(ValueError, match="Unknown UI resource"):
         disabled_registry.read_tool_resource(ui_resources.STATUS_DASHBOARD_URI, auth_required=False)
+
+
+def test_resources_and_skills_enforce_principal_scoping_and_file_isolation(tmp_path):
+    alice_token = "a" * 44
+    bob_token = "b" * 44
+    probe_token = "c" * 44
+    agy_token = "d" * 44
+    config = replace(
+        make_config(tmp_path),
+        static_mcp_clients=(
+            ("alice", alice_token),
+            ("bob", bob_token),
+            ("probe", probe_token),
+            ("agy", agy_token),
+        ),
+        static_client_profiles=(
+            ("alice", "full"),
+            ("bob", "full"),
+            ("probe", "probe"),
+            ("agy", "antigravity"),
+        ),
+    )
+    secret_file = config.allowed_roots[0] / "alice-only.txt"
+    secret_file.write_text("alice confidential bytes", encoding="utf-8")
+
+    server = create_server(config)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    mcp_url = f"http://{host}:{port}/mcp"
+    try:
+        # Alice (full) exposes a local file as a file:// -> mcp4chatgpt://files/<token> resource.
+        _, _, expose_resp = _mcp_post(
+            mcp_url,
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "local_expose_file", "arguments": {"path": str(secret_file)}},
+            },
+            token=alice_token,
+        )
+        file_uri = expose_resp["result"]["structuredContent"]["uri"]
+
+        # Alice sees and reads her exposed file resource.
+        _, _, alice_res = _mcp_post(
+            mcp_url, {"jsonrpc": "2.0", "id": 2, "method": "resources/list", "params": {}}, token=alice_token
+        )
+        alice_uris = {item["uri"] for item in alice_res["result"]["resources"]}
+        assert file_uri in alice_uris
+        _, _, alice_read = _mcp_post(
+            mcp_url,
+            {"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": {"uri": file_uri}},
+            token=alice_token,
+        )
+        assert "contents" in alice_read["result"]
+
+        # Bob (also full, different principal) cannot list or read Alice's exposed file resource!
+        _, _, bob_res = _mcp_post(
+            mcp_url, {"jsonrpc": "2.0", "id": 4, "method": "resources/list", "params": {}}, token=bob_token
+        )
+        bob_uris = {item["uri"] for item in bob_res["result"]["resources"]}
+        assert file_uri not in bob_uris
+        _, _, bob_read = _mcp_post(
+            mcp_url,
+            {"jsonrpc": "2.0", "id": 5, "method": "resources/read", "params": {"uri": file_uri}},
+            token=bob_token,
+        )
+        assert "error" in bob_read
+
+        # Antigravity profile sees only its 23 tool resources + skill:// + ui://, never unpermitted tools or files.
+        _, _, agy_res = _mcp_post(
+            mcp_url, {"jsonrpc": "2.0", "id": 6, "method": "resources/list", "params": {}}, token=agy_token
+        )
+        agy_uris = {item["uri"] for item in agy_res["result"]["resources"]}
+        assert file_uri not in agy_uris
+        assert "mcp4chatgpt://tools/local_run_command" not in agy_uris
+        assert "mcp4chatgpt://tools/read_webpage" in agy_uris
+        assert ui_resources.STATUS_DASHBOARD_URI in agy_uris
+        assert "skill://mcp4chatgpt/local-web-access/SKILL.md" in agy_uris
+
+        for blocked_uri in (file_uri, "mcp4chatgpt://tools/local_run_command", "MCP4ChatGPT.local_run_command"):
+            _, _, blocked = _mcp_post(
+                mcp_url,
+                {"jsonrpc": "2.0", "id": 7, "method": "resources/read", "params": {"uri": blocked_uri}},
+                token=agy_token,
+            )
+            assert "error" in blocked
+            assert "capability_not_allowed" in blocked["error"]["message"]
+
+        # Probe profile only sees server_info, status_dashboard, and ui:// (not local-web-access skill).
+        _, _, probe_res = _mcp_post(
+            mcp_url, {"jsonrpc": "2.0", "id": 8, "method": "resources/list", "params": {}}, token=probe_token
+        )
+        probe_uris = {item["uri"] for item in probe_res["result"]["resources"]}
+        assert probe_uris == {
+            "mcp4chatgpt://tools/server_info",
+            "mcp4chatgpt://tools/status_dashboard",
+            ui_resources.STATUS_DASHBOARD_URI,
+        }
+        _, _, probe_skills = _mcp_post(
+            mcp_url, {"jsonrpc": "2.0", "id": 9, "method": "skills/list", "params": {}}, token=probe_token
+        )
+        assert probe_skills["result"]["skills"] == []
+        _, _, probe_skill_get = _mcp_post(
+            mcp_url,
+            {
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "skills/get",
+                "params": {"uri": "skill://mcp4chatgpt/local-web-access/SKILL.md"},
+            },
+            token=probe_token,
+        )
+        assert "capability_not_allowed" in probe_skill_get["error"]["message"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(5)
+
+
+def test_knowledge_descriptions_have_clear_routing_boundaries(tmp_path):
+    registry = ToolRegistry(make_config(tmp_path), AuditLogger(tmp_path / "audit.jsonl"))
+    for name in (
+        "web_add_to_knowledge",
+        "knowledge_add_source",
+        "knowledge_list_sources",
+        "knowledge_search",
+        "knowledge_fetch",
+        "knowledge_summarize",
+        "knowledge_study_guide",
+        "knowledge_quiz",
+        "knowledge_flashcards",
+    ):
+        desc = registry.tools[name].description
+        assert desc.startswith("Use when "), f"{name} description should start with 'Use when '"
+        assert len(desc) >= 60, f"{name} description too terse: {desc!r}"
+
