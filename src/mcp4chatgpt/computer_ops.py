@@ -266,9 +266,15 @@ def any_backend_running() -> bool:
 
 
 def stop_idle_backends(idle_seconds: float = 120.0) -> dict[str, bool]:
+    cua_stopped = computer_cua_backend.stop_if_idle(idle_seconds)
+    # Keep native helper window tokens alive while CUA still holds fresh snapshots.
+    if computer_cua_backend.has_fresh_snapshots():
+        native_stopped = False
+    else:
+        native_stopped = computer_backend.stop_if_idle(idle_seconds)
     return {
-        "native": computer_backend.stop_if_idle(idle_seconds),
-        "cua": computer_cua_backend.stop_if_idle(idle_seconds),
+        "native": native_stopped,
+        "cua": cua_stopped,
     }
 
 

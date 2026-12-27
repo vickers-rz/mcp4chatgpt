@@ -61,6 +61,13 @@ def _verify_token(token: str) -> bool:
     return hmac.compare_digest(token, _bridge_token)
 
 
+def _fail_pending_futures(futures: list[asyncio.Future[Any]]) -> None:
+    for fut in futures:
+        if not fut.done():
+            fut.set_exception(RuntimeError("Extension disconnected"))
+            fut.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
+
+
 def _normalize_protocol_revision(value: Any) -> int:
     try:
         revision = int(value)
@@ -137,9 +144,7 @@ async def _handler(websocket: Any) -> None:
             "capabilities_advertised": supported_commands is not None,
         }
 
-    for fut in stale_pending:
-        if not fut.done():
-            fut.set_exception(RuntimeError("Extension disconnected"))
+    _fail_pending_futures(stale_pending)
 
     if old is not None:
         try:
@@ -198,9 +203,7 @@ async def _handler(websocket: Any) -> None:
                 _pending.clear()
         if was_active:
             # Cancel only pending futures owned by the disconnecting generation.
-            for fut in stale_pending:
-                if not fut.done():
-                    fut.set_exception(RuntimeError("Extension disconnected"))
+            _fail_pending_futures(stale_pending)
         log.info("ext_bridge: extension disconnected")
 
 

@@ -152,7 +152,9 @@ def test_desktop_stdio_argument_validation_and_secret_isolation(
     assert "MCP_STATIC_TOKEN" not in os.environ
     assert "FIRECRAWL_API_KEY" not in os.environ
 
-    server = desktop_stdio.DesktopStdioServer(cfg)
+    from dataclasses import replace
+
+    server = desktop_stdio.DesktopStdioServer(replace(cfg, computer_mode="interact"))
     try:
         invalid_calls = [
             ("computer_list_apps", {"limit": True}),
@@ -309,3 +311,95 @@ def test_computer_backends_idle_reclamation_protects_45s_snapshot() -> None:
          mock.patch.object(computer_cua_backend.os, "killpg") as killpg_mock:
         assert computer_cua_backend.stop_if_idle(idle_seconds=10.0) is True
         killpg_mock.assert_called_once_with(fake_cua.pid, 15)
+
+
+def test_desktop_stdio_computer_mode_filtering_and_null_params(tmp_path: Path) -> None:
+    from dataclasses import replace
+    from mcp4chatgpt import computer_ops
+
+    stub_cote = tmp_path / "co-te.py"
+    stub_cote.write_text(
+        'def call_tool(name, arguments):\n'
+        '    return {"content": [{"type": "text", "text": "apps-ok"}]}\n',
+        encoding="utf-8",
+    )
+    base_cfg = desktop_stdio.DesktopConfig(
+        project_root=tmp_path,
+        co_te_path=stub_cote,
+        audit_log=tmp_path / "audit.jsonl",
+        log_rotate_bytes=1024 * 1024,
+        log_retention_days=7,
+        computer_mode="observe",
+        computer_allowed_apps=("*",),
+        computer_backend="native",
+        personal_full_access=False,
+        idle_timeout_sec=120.0,
+    )
+
+    # 1. observe mode hides mutating computer_* tools and blocks calling them
+    observe_server = desktop_stdio.DesktopStdioServer(base_cfg)
+    try:
+        listed = observe_server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": None})
+        names = {t["name"] for t in listed["result"]["tools"]}
+        assert names == {
+            "terminal_list_supported_apps",
+            "app_get_context",
+            "terminal_run_command",
+            "terminal_send_input",
+            "computer_permissions",
+            "computer_list_apps",
+            "computer_get_state",
+            "computer_screenshot",
+        }
+        blocked = observe_server.handle({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "computer_click", "arguments": None},
+        })
+        assert blocked["error"]["code"] == -32602
+
+        # Null arguments on zero-arg tool works cleanly
+        ok_null = observe_server.handle({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "terminal_list_supported_apps", "arguments": None},
+        })
+        assert ok_null["result"]["structuredContent"] == {"result": "apps-ok"}
+    finally:
+        observe_server.close()
+
+    # 2. off mode exposes only terminal tools
+    off_server = desktop_stdio.DesktopStdioServer(replace(base_cfg, computer_mode="off"))
+    try:
+        listed_off = off_server.handle({"jsonrpc": "2.0", "id": 4, "method": "tools/list"})
+        assert {t["name"] for t in listed_off["result"]["tools"]} == {
+            "terminal_list_supported_apps",
+            "app_get_context",
+            "terminal_run_command",
+            "terminal_send_input",
+        }
+    finally:
+        off_server.close()
+
+    # 3. stop_idle_backends keeps native helper alive while CUA holds a fresh snapshot
+    fake_native = _FakeProc()
+    now = time.monotonic()
+    fresh_cua = {
+        "cua-snapshot:live": {
+            "app_id": "com.apple.Safari",
+            "window_id": "cua-window:1",
+            "created": now - 5,
+            "elements": {},
+            "binding": "b",
+        }
+    }
+    with mock.patch.object(computer_backend, "_process", fake_native), \
+         mock.patch.object(computer_backend, "_in_flight", 0), \
+         mock.patch.object(computer_backend, "_last_activity_at", now - 200), \
+         mock.patch.object(computer_backend, "_last_snapshot_at", 0.0), \
+         mock.patch.dict(computer_cua_backend._snapshots, fresh_cua, clear=True):
+        stopped = computer_ops.stop_idle_backends(idle_seconds=10.0)
+        assert stopped["native"] is False
+        assert fake_native.terminated is False

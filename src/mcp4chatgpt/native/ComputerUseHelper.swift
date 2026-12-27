@@ -243,19 +243,19 @@ func allowed(_ args: [String: Any]) throws -> [String] {
 }
 
 func processIdentity(_ running: NSRunningApplication) -> UInt64? {
+    var info = proc_bsdinfo()
+    let expected = Int32(MemoryLayout<proc_bsdinfo>.stride)
+    let bytes = proc_pidinfo(running.processIdentifier, PROC_PIDTBSDINFO, 0, &info, expected)
+    if bytes == expected && (info.pbi_start_tvsec > 0 || info.pbi_start_tvusec > 0) {
+        return info.pbi_start_tvsec &* 1_000_000 &+ info.pbi_start_tvusec
+    }
     if let date = running.launchDate {
         let raw = date.timeIntervalSince1970 * 1_000_000
         if raw.isFinite && raw > 0 {
             return UInt64(raw)
         }
     }
-    var info = proc_bsdinfo()
-    let expected = Int32(MemoryLayout<proc_bsdinfo>.stride)
-    let bytes = proc_pidinfo(running.processIdentifier, PROC_PIDTBSDINFO, 0, &info, expected)
-    guard bytes == expected, info.pbi_start_tvsec > 0 || info.pbi_start_tvusec > 0 else {
-        return nil
-    }
-    return info.pbi_start_tvsec &* 1_000_000 &+ info.pbi_start_tvusec
+    return nil
 }
 
 func targetApp(_ args: [String: Any]) throws -> (String, NSRunningApplication, AXUIElement) {
@@ -558,6 +558,16 @@ func screenshotDisplay(_ args: [String: Any]) throws -> [String: Any] {
     ]
 }
 
+func waitForFrontmost(_ pid: pid_t, attempts: Int = 30, intervalMicros: useconds_t = 25_000) -> Bool {
+    for _ in 0..<attempts {
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+            return true
+        }
+        usleep(intervalMicros)
+    }
+    return NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+}
+
 func launchApp(_ args: [String: Any]) throws -> [String: Any] {
     let allowlist = try allowed(args)
     guard let id = args["app_id"] as? String,
@@ -569,7 +579,10 @@ func launchApp(_ args: [String: Any]) throws -> [String: Any] {
         .first(where: { !$0.isTerminated }) {
         var activated = false
         if shouldActivate {
-            activated = existing.activate()
+            snapshots.removeAll()
+            displaySnapshots.removeAll()
+            _ = existing.activate(options: [])
+            activated = waitForFrontmost(existing.processIdentifier, attempts: 12, intervalMicros: 25_000)
             if !activated, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
                 let semaphore = DispatchSemaphore(value: 0)
                 let configuration = NSWorkspace.OpenConfiguration()
@@ -578,7 +591,7 @@ func launchApp(_ args: [String: Any]) throws -> [String: Any] {
                     semaphore.signal()
                 }
                 _ = semaphore.wait(timeout: .now() + 5)
-                activated = NSWorkspace.shared.frontmostApplication?.processIdentifier == existing.processIdentifier
+                activated = waitForFrontmost(existing.processIdentifier, attempts: 32, intervalMicros: 25_000)
             }
         }
         var result: [String: Any] = [
@@ -602,9 +615,7 @@ func launchApp(_ args: [String: Any]) throws -> [String: Any] {
     var launched: NSRunningApplication?
     var launchError: Error?
     let configuration = NSWorkspace.OpenConfiguration()
-    if shouldActivate {
-        configuration.activates = true
-    }
+    configuration.activates = shouldActivate
     NSWorkspace.shared.openApplication(at: url, configuration: configuration) { app, error in
         launched = app
         launchError = error
@@ -618,7 +629,7 @@ func launchApp(_ args: [String: Any]) throws -> [String: Any] {
     guard launchError == nil, let running = launched else {
         throw HelperFailure("launch_failed", effect: "outcome_unknown")
     }
-    return [
+    var result: [String: Any] = [
         "success": true,
         "effect": "completed",
         "app_id": id,
@@ -626,6 +637,10 @@ func launchApp(_ args: [String: Any]) throws -> [String: Any] {
         "already_running": false,
         "observe_again": true,
     ]
+    if shouldActivate {
+        result["activated"] = waitForFrontmost(running.processIdentifier, attempts: 32, intervalMicros: 25_000)
+    }
+    return result
 }
 
 func listWindows(_ args: [String: Any]) throws -> [String: Any] {

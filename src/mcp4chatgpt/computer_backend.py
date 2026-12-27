@@ -535,7 +535,8 @@ def stop_if_idle(idle_seconds: float = 120.0) -> bool:
                 stop()
             return False
         now = time.monotonic()
-        if _last_activity_at > 0 and (now - _last_activity_at) < idle_seconds:
+        effective_idle = max(idle_seconds, SNAPSHOT_TTL)
+        if _last_activity_at > 0 and (now - _last_activity_at) < effective_idle:
             return False
         if _last_snapshot_at > 0 and (now - _last_snapshot_at) < SNAPSHOT_TTL:
             return False
@@ -632,9 +633,10 @@ def call(operation: str, args: dict[str, Any], *, effectful: bool = False) -> di
             raise failure("helper_protocol_error")
         result = response["result"]
         if (
-            operation in {"get_state", "screenshot", "screenshot_display"}
+            operation in {"get_state", "screenshot", "screenshot_display", "list_windows", "select_window_background"}
             or "snapshot_id" in result
             or "display_snapshot_id" in result
+            or "windows" in result
         ):
             _last_snapshot_at = time.monotonic()
         return result

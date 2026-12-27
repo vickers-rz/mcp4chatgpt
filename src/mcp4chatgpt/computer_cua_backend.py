@@ -392,6 +392,16 @@ def stop() -> None:
                         pass
 
 
+def has_fresh_snapshots() -> bool:
+    if not _lock.acquire(blocking=False):
+        return True
+    try:
+        _prune_snapshots()
+        return bool(_snapshots)
+    finally:
+        _lock.release()
+
+
 def stop_if_idle(idle_seconds: float = 120.0) -> bool:
     """Stop the owned CUA process only when idle and no fresh snapshot remains."""
     if idle_seconds <= 0 or not _lock.acquire(blocking=False):
@@ -404,7 +414,8 @@ def stop_if_idle(idle_seconds: float = 120.0) -> bool:
                 stop()
             return False
         now = time.monotonic()
-        if _last_activity_at > 0 and (now - _last_activity_at) < idle_seconds:
+        effective_idle = max(idle_seconds, SNAPSHOT_TTL)
+        if _last_activity_at > 0 and (now - _last_activity_at) < effective_idle:
             return False
         _prune_snapshots()
         if _snapshots:

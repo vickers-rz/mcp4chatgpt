@@ -417,6 +417,12 @@ _TERMINAL_TOOLS: frozenset[str] = frozenset({
     "terminal_run_command",
     "terminal_send_input",
 })
+_OBSERVE_COMPUTER_TOOLS: frozenset[str] = frozenset({
+    "computer_permissions",
+    "computer_list_apps",
+    "computer_get_state",
+    "computer_screenshot",
+})
 _COMPUTER_TOOLS: frozenset[str] = ALLOWED_TOOLS - _TERMINAL_TOOLS
 
 
@@ -699,6 +705,14 @@ class DesktopStdioServer:
         except OSError:
             pass
 
+    def _active_tool_names(self) -> frozenset[str]:
+        mode = self.config.computer_mode
+        if mode == "interact":
+            return ALLOWED_TOOLS
+        if mode == "observe":
+            return _TERMINAL_TOOLS | _OBSERVE_COMPUTER_TOOLS
+        return _TERMINAL_TOOLS
+
     def _ensure_reaper(self, computer_ops: Any) -> None:
         with self._reaper_lock:
             if self._stop_event.is_set():
@@ -710,8 +724,10 @@ class DesktopStdioServer:
             def _reap_loop() -> None:
                 while not self._stop_event.wait(interval):
                     computer_ops.stop_idle_backends(self.config.idle_timeout_sec)
-                    if not computer_ops.any_backend_running():
-                        return
+                    with self._reaper_lock:
+                        if not computer_ops.any_backend_running() or self._stop_event.is_set():
+                            self._reaper_thread = None
+                            return
 
             self._reaper_thread = threading.Thread(
                 target=_reap_loop,
@@ -876,7 +892,9 @@ class DesktopStdioServer:
             return _make_error(-32600, "Invalid method", request_id)
         if "id" not in request:
             return None
-        params = request.get("params", {})
+        params = request.get("params")
+        if params is None:
+            params = {}
         if not isinstance(params, dict):
             return _make_error(-32602, "Expected an object for params", request_id)
 
@@ -897,11 +915,18 @@ class DesktopStdioServer:
         elif method == "ping":
             result = {}
         elif method == "tools/list":
-            result = {"tools": copy.deepcopy(list(_TOOL_DEFINITIONS))}
+            active = self._active_tool_names()
+            result = {
+                "tools": copy.deepcopy(
+                    [item for item in _TOOL_DEFINITIONS if item["name"] in active]
+                )
+            }
         elif method == "tools/call":
             name = params.get("name")
-            arguments = params.get("arguments", {})
-            if not isinstance(name, str) or name not in TOOL_MAP:
+            arguments = params.get("arguments")
+            if arguments is None:
+                arguments = {}
+            if not isinstance(name, str) or name not in self._active_tool_names():
                 return _make_error(-32602, "Unknown desktop tool", request_id)
             if not isinstance(arguments, dict):
                 return _make_error(-32602, "Expected an object for arguments", request_id)
