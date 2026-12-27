@@ -104,6 +104,7 @@ def _collect_coding_tasks(
 
     store = WorktreeStore(store_root)
     candidates: list[dict[str, Any]] = []
+    allowed_repo_cache: dict[str, bool] = {}
     for path in tasks_dir.glob("*.json"):
         try:
             record = store._read_json(path)
@@ -124,11 +125,15 @@ def _collect_coding_tasks(
         raw_repo = record.get("source_repo")
         if not isinstance(raw_repo, str) or not raw_repo:
             continue
-        try:
-            resolved_repo = resolve_allowed_path(raw_repo, config.allowed_roots, must_exist=True)
-        except Exception:
-            continue
-        if not resolved_repo.is_dir():
+        repo_ok = allowed_repo_cache.get(raw_repo)
+        if repo_ok is None:
+            try:
+                resolved_repo = resolve_allowed_path(raw_repo, config.allowed_roots, must_exist=True)
+                repo_ok = resolved_repo.is_dir()
+            except Exception:
+                repo_ok = False
+            allowed_repo_cache[raw_repo] = repo_ok
+        if not repo_ok:
             continue
         candidates.append(record)
 
@@ -150,20 +155,21 @@ def _collect_coding_tasks(
                 principal_hash=principal_hash,
                 workspace_id=str(scope["workspace_id"]),
             )
+            item["validation_status"] = _task_validation_status(item)
             observed.append(item)
         except Exception as exc:
-            observed.append(
-                {
-                    "task_id": rec_task_id,
-                    "source_repo": str(rec_repo),
-                    "state": str(record.get("state", "unknown")),
-                    "base_commit": record.get("base_commit"),
-                    "published_commit": record.get("published_commit"),
-                    "integrated_source_commit": record.get("integrated_source_commit"),
-                    "updated_at": record.get("updated_at"),
-                    "inspect_error": f"{type(exc).__name__}: {redact(str(exc))}",
-                }
-            )
+            fallback = {
+                "task_id": rec_task_id,
+                "source_repo": str(rec_repo),
+                "state": str(record.get("state", "unknown")),
+                "base_commit": record.get("base_commit"),
+                "published_commit": record.get("published_commit"),
+                "integrated_source_commit": record.get("integrated_source_commit"),
+                "updated_at": record.get("updated_at"),
+                "inspect_error": f"{type(exc).__name__}: {redact(str(exc))}",
+            }
+            fallback["validation_status"] = "inspect_error"
+            observed.append(fallback)
     return observed, None
 
 
@@ -268,31 +274,17 @@ def collect_dashboard(
     return snapshot
 
 
-def _task_validation_label(task: dict[str, Any]) -> str:
+def _task_validation_status(task: dict[str, Any]) -> str:
     if task.get("inspect_error"):
         return "inspect_error"
     validation = task.get("validation")
     if not validation:
         return "not_validated"
-    if (
-        task.get("validation_current") is False
-        or (isinstance(validation, dict) and (
-            validation.get("current") is False
-            or validation.get("valid") is False
-            or validation.get("stale") is True
-        ))
-    ):
+    if task.get("validation_current") is False:
         return "stale"
-    if (
-        task.get("validation_current") is True
-        or (isinstance(validation, dict) and (
-            validation.get("passed") is True
-            or validation.get("ok") is True
-            or validation.get("exit_code") == 0
-        ))
-    ):
+    if task.get("validation_current") is True:
         return "valid"
-    if isinstance(validation, dict) and (validation.get("passed") is False or validation.get("ok") is False):
+    if isinstance(validation, dict) and validation.get("exit_code") not in (None, 0):
         return "failed"
     return "recorded"
 
@@ -356,7 +348,8 @@ def format_dashboard_summary(snapshot: dict[str, Any]) -> str:
         for task in tasks[:8]:
             t_id = task.get("task_id") or "unknown"
             t_state = task.get("state") or "unknown"
-            lines.append(f"  - {t_id}: state={t_state}, validation={_task_validation_label(task)}")
+            v_status = task.get("validation_status") or _task_validation_status(task)
+            lines.append(f"  - {t_id}: state={t_state}, validation={v_status}")
         if len(tasks) > 8:
             lines.append(f"  - … (+{len(tasks) - 8} more)")
 

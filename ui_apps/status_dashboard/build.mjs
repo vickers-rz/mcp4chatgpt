@@ -19,8 +19,14 @@ const bundled = await esbuild.build({
   logLevel: 'info',
 });
 
+const minifiedCss = await esbuild.transform(css, {
+  loader: 'css',
+  minify: true,
+  target: 'es2022',
+});
+
 const js = bundled.outputFiles[0].text.replace(/<\/script/gi, '<\\/script');
-const safeCss = css.replace(/<\/style/gi, '<\\/style');
+const safeCss = minifiedCss.code.trim().replace(/<\/style/gi, '<\\/style');
 
 const html = `<!doctype html>
 <html lang="en">

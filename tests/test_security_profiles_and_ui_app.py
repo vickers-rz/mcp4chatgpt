@@ -362,6 +362,24 @@ def test_status_dashboard_ui_resource_scoping_staleness_and_rollback(tmp_path):
     assert len(alice_data["coding_tasks"]) == 1
     assert alice_data["coding_tasks"][0]["task_id"] == "dash-task"
     assert alice_data["coding_tasks"][0]["validation_current"] is False
+    assert alice_data["coding_tasks"][0]["validation_status"] == "stale"
+
+    # Verify ui_resources mtime/size cache invalidates cleanly when file changes.
+    custom_html = tmp_path / "custom_dash.html"
+    custom_html.write_text("<!doctype html><title>v1</title>", encoding="utf-8")
+    monkeypatch_env = "MCP_STATUS_DASHBOARD_HTML"
+    import os
+    old_override = os.environ.get(monkeypatch_env)
+    try:
+        os.environ[monkeypatch_env] = str(custom_html)
+        assert "v1" in ui_resources.read_resource(ui_resources.STATUS_DASHBOARD_URI)["contents"][0]["text"]
+        custom_html.write_text("<!doctype html><title>v2-updated</title>", encoding="utf-8")
+        assert "v2-updated" in ui_resources.read_resource(ui_resources.STATUS_DASHBOARD_URI)["contents"][0]["text"]
+    finally:
+        if old_override is None:
+            os.environ.pop(monkeypatch_env, None)
+        else:
+            os.environ[monkeypatch_env] = old_override
 
     bob_dash = registry.call_tool("status_dashboard", {}, "static-mcp:bob")["structuredContent"]
     assert bob_dash["caller"] == {"principal": "static-mcp:bob", "profile": "antigravity"}

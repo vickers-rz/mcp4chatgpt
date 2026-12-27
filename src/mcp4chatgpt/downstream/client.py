@@ -78,6 +78,7 @@ class StdioMCPClient:
         self._tools: list[dict[str, Any]] = []
         self._tools_lock = threading.Lock()
         self._tools_generation = 0
+        self._published_seq = 0
         self._catalog_refresh_task: asyncio.Task | None = None
         self._catalog_error: str | None = None
         self._pid: int | None = None
@@ -105,6 +106,11 @@ class StdioMCPClient:
         """Read incarnation and definitions together, including during restart."""
         with self._tools_lock:
             return self._instance_id, deepcopy(self._tools)
+
+    def catalog_token(self) -> tuple[str, int]:
+        """Return lightweight incarnation + published catalog sequence without copying schemas."""
+        with self._tools_lock:
+            return self._instance_id, self._published_seq
 
     @property
     def catalog_error(self) -> str | None:
@@ -146,6 +152,7 @@ class StdioMCPClient:
         with self._tools_lock:
             self._instance_id = uuid.uuid4().hex
             self._tools = []
+            self._published_seq = 0
             self._catalog_error = None
         self._ready.clear()
         self._start_error = None
@@ -377,6 +384,7 @@ class StdioMCPClient:
         tools = await asyncio.wait_for(self._discover_tools(), timeout=self._startup_timeout)
         with self._tools_lock:
             self._tools = tools
+            self._published_seq += 1
         if generation != self._tools_generation:
             self._catalog_refresh_task = asyncio.create_task(self._refresh_tools())
 
@@ -428,6 +436,7 @@ class StdioMCPClient:
                 if generation == self._tools_generation:
                     with self._tools_lock:
                         self._tools = tools
+                        self._published_seq += 1
                         self._catalog_error = None
             except Exception as exc:
                 catalog_error = str(exc)[:1000] or type(exc).__name__

@@ -20,9 +20,9 @@ import threading
 import time
 import uuid
 from copy import deepcopy
+from dataclasses import dataclass, field
 from referencing import Registry
 from referencing.exceptions import NoSuchResource
-from dataclasses import dataclass
 from typing import Any, Callable
 
 from jsonschema import Draft202012Validator
@@ -52,6 +52,13 @@ from .workspace import coding_task_tool_api, worktree_tool_api
 
 
 ToolHandler = Callable[[Config, dict[str, Any]], Any]
+
+
+def _deny_external_schema_retrieval(uri: str):
+    raise NoSuchResource(ref=uri)
+
+
+_DENY_EXTERNAL_REF_REGISTRY = Registry(retrieve=_deny_external_schema_retrieval)
 
 @dataclass(frozen=True)
 class CallContext:
@@ -124,22 +131,39 @@ class Tool:
     backend_instance_id: str | None = None
     original_name: str | None = None
     needs_client_id: bool = False
+    _def_cache: dict[tuple[bool, bool], dict[str, Any]] = field(
+        default_factory=dict, init=False, repr=False, compare=False,
+    )
+    _revision_cache: str | None = field(
+        default=None, init=False, repr=False, compare=False,
+    )
+    _validator_cache: Any = field(
+        default=None, init=False, repr=False, compare=False,
+    )
 
-    def definition(self, *, auth_required: bool = True, ui_apps_enabled: bool = True) -> dict[str, Any]:
+    @property
+    def title(self) -> str:
+        return self.name.replace("_", " ").title()
+
+    def _readonly_definition(self, *, auth_required: bool = True, ui_apps_enabled: bool = True) -> dict[str, Any]:
+        key = (auth_required, ui_apps_enabled)
+        cached = self._def_cache.get(key)
+        if cached is not None:
+            return cached
         security_schemes = [{"type": "oauth2", "scopes": ["local", "web", "knowledge"]}]
         annotations = (
-            self.annotations_override
+            dict(self.annotations_override)
             if self.annotations_override is not None
             else _annotations_for_tool(self.name)
         )
-        title = self.name.replace("_", " ").title()
+        title = self.title
         meta: dict[str, Any] = {
             "openai/toolInvocation/invoking": f"Running {title}",
             "openai/toolInvocation/invoked": f"Finished {title}",
         }
         if self.meta_override and ui_apps_enabled:
             meta.update(deepcopy(self.meta_override))
-        definition = {
+        definition: dict[str, Any] = {
             "name": self.name,
             "title": title,
             "description": self.description,
@@ -154,7 +178,13 @@ class Tool:
         if auth_required:
             definition["securitySchemes"] = security_schemes
             definition["_meta"]["securitySchemes"] = security_schemes
-        return deepcopy(definition)
+        self._def_cache[key] = definition
+        return definition
+
+    def definition(self, *, auth_required: bool = True, ui_apps_enabled: bool = True) -> dict[str, Any]:
+        return deepcopy(
+            self._readonly_definition(auth_required=auth_required, ui_apps_enabled=ui_apps_enabled)
+        )
 
 
 def _schema(properties: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
@@ -166,107 +196,121 @@ def _schema(properties: dict[str, Any], required: list[str] | None = None) -> di
     return {"type": "object", "properties": properties, "required": required or [], "additionalProperties": False}
 
 
+_MUTATING_TOOLS: frozenset[str] = frozenset({
+    "coding_task_create", "coding_task_validate", "coding_task_reconcile_validation",
+    "coding_task_publish", "coding_task_integrate", "coding_task_write_file", "coding_task_apply_patch",
+    "pdf_redact_text", "pdf_insert_text",
+    "computer_click", "computer_press_key", "computer_type_text", "computer_type_keyboard", "computer_request_permissions", "computer_launch_app", "computer_activate_window", "computer_pointer_move", "computer_pointer_click", "computer_pointer_drag", "computer_pointer_scroll",
+    "local_write_file",
+    "local_apply_patch", "local_strict_write_file", "local_strict_apply_patch",
+    "local_worktree_create", "local_worktree_remove",
+    "local_run_command",
+    "local_start_job",
+    "local_cancel_job",
+    "app_write_text",
+    "terminal_run_command",
+    "terminal_send_input",
+    "web_add_to_knowledge",
+    "knowledge_add_source",
+    "ext_navigate",
+    "ext_click_element",
+    "ext_fill_input",
+    "ext_run_js",
+    "ext_start_js_job",
+    "ext_cancel_job",
+    "ext_search_web",
+    "ext_read_webpage",
+    "ext_web_rag",
+    "ext_archive_webpage",
+    "search_web",
+    "read_webpage",
+})
+
+_OPEN_WORLD_EXACT: frozenset[str] = frozenset({
+    "ext_search_web", "ext_read_webpage", "ext_web_rag", "ext_archive_webpage",
+    "search_web", "read_webpage",
+    "computer_list_apps", "computer_get_state", "computer_screenshot", "computer_list_displays", "computer_screenshot_display", "computer_launch_app", "computer_activate_window", "computer_pointer_move", "computer_pointer_click", "computer_pointer_drag", "computer_pointer_scroll", "computer_click", "computer_press_key", "computer_type_text", "computer_type_keyboard",
+    "local_run_command",
+    "local_start_job",
+    "coding_task_validate",
+    "app_get_context",
+    "app_write_text",
+    "terminal_run_command",
+    "terminal_send_input",
+    "terminal_list_supported_apps",
+    "terminal_get_app_context",
+    "chrome_list_tabs",
+    "chrome_get_active_tab_context",
+    "browser_list_tabs",
+    "browser_current_tab",
+    "browser_get_page_text",
+    "browser_get_selection",
+    "browser_get_links",
+    "ext_connection_status",
+    "ext_list_tabs",
+    "ext_get_active_tab",
+    "ext_get_dom",
+    "ext_get_element_state",
+    "ext_get_selection",
+    "ext_screenshot",
+    "ext_navigate",
+    "ext_click_element",
+    "ext_fill_input",
+    "ext_run_js",
+    "ext_start_js_job",
+    "ext_get_job",
+    "ext_get_job_result",
+    "ext_cancel_job",
+    "ext_listen_changes",
+})
+
+_DESTRUCTIVE_TOOLS: frozenset[str] = frozenset({
+    "coding_task_create", "coding_task_validate", "coding_task_reconcile_validation",
+    "coding_task_publish", "coding_task_integrate", "coding_task_write_file", "coding_task_apply_patch",
+    "pdf_redact_text", "pdf_insert_text",
+    "computer_click", "computer_press_key", "computer_type_text", "computer_type_keyboard", "computer_launch_app", "computer_activate_window", "computer_pointer_move", "computer_pointer_click", "computer_pointer_drag", "computer_pointer_scroll",
+    "local_write_file",
+    "local_apply_patch",
+    "local_worktree_create",
+    "local_worktree_remove",
+    "local_run_command",
+    "local_start_job",
+    "local_cancel_job",
+    "app_write_text",
+    "terminal_run_command",
+    "terminal_send_input",
+    "ext_navigate",
+    "ext_click_element",
+    "ext_fill_input",
+    "ext_run_js",
+    "ext_start_js_job",
+    "ext_cancel_job",
+})
+
+_PROTOCOL_IDEMPOTENT_TOOLS: frozenset[str] = frozenset({
+    "local_start_job", "local_cancel_job",
+    "local_strict_write_file", "local_strict_apply_patch",
+    "local_operation_reconcile",
+    "local_worktree_create", "local_worktree_remove",
+})
+
+
 def _annotations_for_tool(name: str) -> dict[str, bool]:
     """Classify tool side effects for ChatGPT's approval and safety UI.
 
     These hints are advisory only; the server still enforces OAuth, path
     allowlists, command blocking, and audit logging independently.
     """
-    mutating = {
-        "coding_task_create", "coding_task_validate", "coding_task_reconcile_validation",
-        "coding_task_publish", "coding_task_integrate", "coding_task_write_file", "coding_task_apply_patch",
-        "pdf_redact_text", "pdf_insert_text",
-        "computer_click", "computer_press_key", "computer_type_text", "computer_type_keyboard", "computer_request_permissions", "computer_launch_app", "computer_activate_window", "computer_pointer_move", "computer_pointer_click", "computer_pointer_drag", "computer_pointer_scroll",
-        "local_write_file",
-        "local_apply_patch", "local_strict_write_file", "local_strict_apply_patch",
-        "local_worktree_create", "local_worktree_remove",
-        "local_run_command",
-        "local_start_job",
-        "local_cancel_job",
-        "app_write_text",
-        "terminal_run_command",
-        "terminal_send_input",
-        "web_add_to_knowledge",
-        "knowledge_add_source",
-        "ext_navigate",
-        "ext_click_element",
-        "ext_fill_input",
-        "ext_run_js",
-        "ext_start_js_job",
-        "ext_cancel_job",
-        "ext_search_web",
-        "ext_read_webpage",
-        "ext_web_rag",
-        "ext_archive_webpage",
-        "search_web",
-        "read_webpage",
-    }
-    open_world = (name.startswith("web_") and not name.startswith("web_archive_")) or name in {"ext_search_web", "ext_read_webpage", "ext_web_rag", "ext_archive_webpage"} or name in {"search_web", "read_webpage"} or name in {
-        "computer_list_apps", "computer_get_state", "computer_screenshot", "computer_list_displays", "computer_screenshot_display", "computer_launch_app", "computer_activate_window", "computer_pointer_move", "computer_pointer_click", "computer_pointer_drag", "computer_pointer_scroll", "computer_click", "computer_press_key", "computer_type_text", "computer_type_keyboard",
-        "local_run_command",
-        "local_start_job",
-        "coding_task_validate",
-        "app_get_context",
-        "app_write_text",
-        "terminal_run_command",
-        "terminal_send_input",
-        "terminal_list_supported_apps",
-        "terminal_get_app_context",
-        "chrome_list_tabs",
-        "chrome_get_active_tab_context",
-        "browser_list_tabs",
-        "browser_current_tab",
-        "browser_get_page_text",
-        "browser_get_selection",
-        "browser_get_links",
-        "ext_connection_status",
-        "ext_list_tabs",
-        "ext_get_active_tab",
-        "ext_get_dom",
-        "ext_get_element_state",
-        "ext_get_selection",
-        "ext_screenshot",
-        "ext_navigate",
-        "ext_click_element",
-        "ext_fill_input",
-        "ext_run_js",
-        "ext_start_js_job",
-        "ext_get_job",
-        "ext_get_job_result",
-        "ext_cancel_job",
-        "ext_listen_changes",
-    }
-    destructive = name in {
-        "coding_task_create", "coding_task_validate", "coding_task_reconcile_validation",
-        "coding_task_publish", "coding_task_integrate", "coding_task_write_file", "coding_task_apply_patch",
-        "pdf_redact_text", "pdf_insert_text",
-        "computer_click", "computer_press_key", "computer_type_text", "computer_type_keyboard", "computer_launch_app", "computer_activate_window", "computer_pointer_move", "computer_pointer_click", "computer_pointer_drag", "computer_pointer_scroll",
-        "local_write_file",
-        "local_apply_patch",
-        "local_worktree_create",
-        "local_worktree_remove",
-        "local_run_command",
-        "local_start_job",
-        "local_cancel_job",
-        "app_write_text",
-        "terminal_run_command",
-        "terminal_send_input",
-        "ext_navigate",
-        "ext_click_element",
-        "ext_fill_input",
-        "ext_run_js",
-        "ext_start_js_job",
-        "ext_cancel_job",
-    }
-    protocol_idempotent = name in {"local_start_job", "local_cancel_job",
-                                   "local_strict_write_file", "local_strict_apply_patch",
-                                   "local_operation_reconcile",
-                                   "local_worktree_create", "local_worktree_remove"}
+    is_mutating = name in _MUTATING_TOOLS
+    open_world = (
+        (name.startswith("web_") and not name.startswith("web_archive_"))
+        or name in _OPEN_WORLD_EXACT
+    )
     return {
-        "readOnlyHint": name not in mutating,
-        "destructiveHint": destructive,
+        "readOnlyHint": not is_mutating,
+        "destructiveHint": name in _DESTRUCTIVE_TOOLS,
         "openWorldHint": open_world,
-        "idempotentHint": name not in mutating or protocol_idempotent,
+        "idempotentHint": (not is_mutating) or (name in _PROTOCOL_IDEMPOTENT_TOOLS),
     }
 
 
@@ -1447,8 +1491,19 @@ class ToolRegistry:
         # Append downstream tool names (if any downstream manager is configured)
         self._downstream_tool_names: tuple[str, ...] = ()
         self._downstream_tool_channels: dict[str, str] = {}
+        self._last_downstream_seq: int | None = None
+        self._last_downstream_snapshot: list[Any] | None = None
+        self._profile_selection_cache: dict[str, tuple[tuple[str, ...], str]] = {}
+        is_native_manager = (
+            isinstance(self._downstream_manager, DownstreamMCPManager)
+            and "get_tools" not in getattr(self._downstream_manager, "__dict__", {})
+        )
+        if is_native_manager:
+            self._last_downstream_seq = self._downstream_manager.sync_catalog()
         if self._downstream_manager is not None:
             ds_tools = self._downstream_manager.get_tools()
+            if not is_native_manager:
+                self._last_downstream_snapshot = deepcopy(list(ds_tools))
             for ds_tool in ds_tools:
                 self.tools[ds_tool.namespaced_name] = self._make_downstream_tool(ds_tool)
                 self._downstream_tool_channels[ds_tool.namespaced_name] = ds_tool.downstream_id
@@ -1553,18 +1608,28 @@ class ToolRegistry:
         )
 
     def _definition_hash(self, names: tuple[str, ...], *, auth_required: bool, exposure: str = "") -> str:
-        definitions = [self.tools[name].definition(auth_required=auth_required) for name in sorted(names)]
+        definitions = [
+            self.tools[name]._readonly_definition(
+                auth_required=auth_required, ui_apps_enabled=self.ui_apps_enabled
+            )
+            for name in sorted(names)
+        ]
         encoded = json.dumps({"exposure": exposure, "tools": definitions}, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
     @staticmethod
     def _capability_revision(tool: Tool) -> str:
-        payload = {"definition": tool.definition(auth_required=False),
+        cached = tool._revision_cache
+        if cached is not None:
+            return cached
+        payload = {"definition": tool._readonly_definition(auth_required=False),
                    "backend_id": tool.backend_id,
                    "backend_instance_id": tool.backend_instance_id,
                    "original_name": tool.original_name}
-        return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"),
-                                         ensure_ascii=False).encode()).hexdigest()
+        rev = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                                        ensure_ascii=False).encode()).hexdigest()
+        object.__setattr__(tool, "_revision_cache", rev)
+        return rev
 
     def bind_capabilities(self, names: tuple[str, ...]) -> tuple[tuple[str, str], ...]:
         """Snapshot only selected canonical tools; unrelated catalog edits remain valid.
@@ -1604,7 +1669,7 @@ class ToolRegistry:
         entries = [{
             "source": self._catalog_sources[name],
             "revision": self._capability_revision(self.tools[name]),
-            "tool": self.tools[name].definition(auth_required=False),
+            "tool": self.tools[name]._readonly_definition(auth_required=False),
             "metadata": {
                 **metadata_payload(self._catalog_entry_by_name[name]),
                 "keywords": list(self._catalog_entry_by_name[name].keywords),
@@ -1647,6 +1712,7 @@ class ToolRegistry:
         self.catalog_version = self._catalog_hash()
         self._all_listed_names = self._select_listed_names()
         self._listed_tool_name_set = frozenset(self._all_listed_names)
+        self._profile_selection_cache.clear()
         self.toolset_hash = self._definition_hash(
             self._all_listed_names,
             auth_required=False,
@@ -1657,6 +1723,10 @@ class ToolRegistry:
         """Synchronize the capability catalog with the manager's current downstream tools."""
         if self._downstream_manager is None:
             return False
+        is_native_manager = (
+            isinstance(self._downstream_manager, DownstreamMCPManager)
+            and "get_tools" not in getattr(self._downstream_manager, "__dict__", {})
+        )
         if isinstance(self._downstream_manager, DownstreamMCPManager) and (lazy_target or lazy_query):
             try:
                 self._downstream_manager.activate_lazy(lazy_target, query=lazy_query)
@@ -1665,7 +1735,15 @@ class ToolRegistry:
                 return False
         with self._catalog_lock:
             try:
-                ds_tools = self._downstream_manager.get_tools()
+                if is_native_manager:
+                    seq = self._downstream_manager.sync_catalog()
+                    if seq == self._last_downstream_seq:
+                        return False
+                    ds_tools = self._downstream_manager.get_tools()
+                else:
+                    ds_tools = self._downstream_manager.get_tools()
+                    if self._last_downstream_snapshot is not None and ds_tools == self._last_downstream_snapshot:
+                        return False
             except Exception as exc:
                 self.audit.log("capability_catalog_refresh", ok=False, error=str(exc))
                 return False
@@ -1693,6 +1771,10 @@ class ToolRegistry:
                     ):
                         changed = True
                         break
+            if is_native_manager:
+                self._last_downstream_seq = seq
+            else:
+                self._last_downstream_snapshot = deepcopy(list(ds_tools))
             if not changed:
                 return False
 
@@ -1730,7 +1812,7 @@ class ToolRegistry:
                 "name": entry.name,
                 "description": entry.description[:240],
                 "source": entry.source,
-                "annotations": self.tools[entry.name].definition(auth_required=False).get("annotations", {}),
+                "annotations": dict(self.tools[entry.name]._readonly_definition(auth_required=False).get("annotations", {})),
             } for entry in ranked[:limit]]
         return {"catalog_version": version, "matches": matches, "truncated": len(ranked) > limit}
 
@@ -1855,14 +1937,21 @@ class ToolRegistry:
     def _validate_capability_arguments(self, tool: Tool, arguments: Any) -> None:
         if not isinstance(arguments, dict):
             raise ValueError("capability_arguments_invalid")
-        schema = tool.input_schema
-        self._check_schema_references(schema)
+        validator = tool._validator_cache
+        if validator is None:
+            schema = tool.input_schema
+            self._check_schema_references(schema)
+            try:
+                validator_type = validator_for(schema, default=Draft202012Validator)
+                validator_type.check_schema(schema)
+                validator = validator_type(schema, registry=_DENY_EXTERNAL_REF_REGISTRY)
+            except SchemaError as exc:
+                raise ValueError("capability_schema_invalid") from exc
+            except Exception as exc:
+                raise ValueError("capability_schema_invalid") from exc
+            object.__setattr__(tool, "_validator_cache", validator)
         try:
-            validator_type = validator_for(schema, default=Draft202012Validator)
-            validator_type.check_schema(schema)
-            validator_type(schema, registry=Registry(retrieve=self._deny_schema_retrieval)).validate(arguments)
-        except SchemaError as exc:
-            raise ValueError("capability_schema_invalid") from exc
+            validator.validate(arguments)
         except ValidationError as exc:
             raise ValueError(f"capability_arguments_invalid: {exc.message[:240]}") from exc
         except Exception as exc:
@@ -1891,14 +1980,20 @@ class ToolRegistry:
                 profile_name = client_profiles.profile_for_principal(
                     client_id, getattr(self.config, "static_client_profiles", ()),
                 )
-                selected_names = tuple(
-                    name for name in self._catalog_names if name in profile_allowed
-                ) + tuple(
-                    name for name in self._listed_capability_tool_names if name in profile_allowed
-                )
-                toolset_hash = self._definition_hash(
-                    selected_names, auth_required=False, exposure=f"profile:{profile_name}",
-                )
+                cached_sel = self._profile_selection_cache.get(profile_name)
+                if cached_sel is None:
+                    selected_names = tuple(
+                        name for name in self._catalog_names if name in profile_allowed
+                    ) + tuple(
+                        name for name in self._listed_capability_tool_names if name in profile_allowed
+                    )
+                    toolset_hash = self._definition_hash(
+                        selected_names, auth_required=False, exposure=f"profile:{profile_name}",
+                    )
+                    cached_sel = (selected_names, toolset_hash)
+                    self._profile_selection_cache[profile_name] = cached_sel
+                else:
+                    selected_names, toolset_hash = cached_sel
             else:
                 selected_names = self._all_listed_names
                 toolset_hash = self.toolset_hash
@@ -1932,9 +2027,7 @@ class ToolRegistry:
                 {
                     "uri": f"mcp4chatgpt://tools/{name}",
                     "name": f"MCP4ChatGPT.{name}",
-                    "title": self.tools[name].definition(
-                        auth_required=False, ui_apps_enabled=self.ui_apps_enabled
-                    )["title"],
+                    "title": self.tools[name].title,
                     "description": self.tools[name].description,
                     "mimeType": "application/json",
                 }

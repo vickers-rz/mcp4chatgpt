@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -55,14 +56,28 @@ def _dashboard_html_path() -> Path:
     return Path(__file__).resolve().parent / "ui" / "status_dashboard.html"
 
 
+_HTML_CACHE_LOCK = threading.Lock()
+_HTML_CACHE: tuple[str, int, int, str] | None = None
+
+
 def _load_dashboard_html() -> tuple[str, int]:
+    global _HTML_CACHE
     path = _dashboard_html_path()
-    data = path.read_bytes()
-    if not data:
+    stat = path.stat()
+    size = stat.st_size
+    if size <= 0:
         raise ValueError(f"UI resource is empty: {path}")
-    if len(data) >= _MAX_HTML_BYTES:
-        raise ValueError(f"UI resource exceeds 10 MiB limit: {len(data)} bytes")
-    return data.decode("utf-8"), len(data)
+    if size >= _MAX_HTML_BYTES:
+        raise ValueError(f"UI resource exceeds 10 MiB limit: {size} bytes")
+    key_path = str(path)
+    with _HTML_CACHE_LOCK:
+        cached = _HTML_CACHE
+        if cached is not None and cached[0] == key_path and cached[1] == stat.st_mtime_ns and cached[2] == size:
+            return cached[3], size
+    text = path.read_bytes().decode("utf-8")
+    with _HTML_CACHE_LOCK:
+        _HTML_CACHE = (key_path, stat.st_mtime_ns, size, text)
+    return text, size
 
 
 def list_resources(*, enabled: bool = True) -> list[dict[str, Any]]:

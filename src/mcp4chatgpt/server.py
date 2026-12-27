@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import functools
 import json
 import re
 import ssl
@@ -150,9 +151,25 @@ def _host_without_port(host: str) -> str:
     return host
 
 
+@functools.lru_cache(maxsize=32)
+def _normalized_allowed_hosts(hosts: tuple[str, ...]) -> frozenset[str]:
+    return frozenset(_host_without_port(item) for item in hosts)
+
+
 def _host_allowed(handler: BaseHTTPRequestHandler, config: Config) -> bool:
     host = _host_without_port(handler.headers.get("Host", ""))
-    return host in {_host_without_port(item) for item in config.allowed_hosts}
+    return host in _normalized_allowed_hosts(tuple(config.allowed_hosts))
+
+
+@functools.lru_cache(maxsize=32)
+def _trusted_origins(allowed_origins: tuple[str, ...], public_base_url: str) -> frozenset[str]:
+    trusted = set(allowed_origins)
+    if urlparse(public_base_url).scheme.lower() == "https":
+        try:
+            trusted.add(normalize_origin(public_base_url))
+        except ValueError:
+            pass
+    return frozenset(trusted)
 
 
 def _origin_allowed(handler: BaseHTTPRequestHandler, config: Config) -> bool:
@@ -165,13 +182,7 @@ def _origin_allowed(handler: BaseHTTPRequestHandler, config: Config) -> bool:
         normalized = normalize_origin(raw_origin)
     except ValueError:
         return False
-    trusted = set(config.allowed_origins)
-    if urlparse(config.public_base_url).scheme.lower() == "https":
-        try:
-            trusted.add(normalize_origin(config.public_base_url))
-        except ValueError:
-            pass
-    return normalized in trusted
+    return normalized in _trusted_origins(config.allowed_origins, config.public_base_url)
 
 
 def _is_local_request(handler: BaseHTTPRequestHandler) -> bool:

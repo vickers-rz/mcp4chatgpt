@@ -71,20 +71,26 @@ function badge(label, tone) {
   return el('span', {className: `badge ${tone || 'info'}`}, label);
 }
 
+const VALIDATION_BADGES = {
+  valid: {label: 'valid', tone: 'ok'},
+  stale: {label: 'stale', tone: 'warn'},
+  not_validated: {label: 'not validated', tone: 'warn'},
+  failed: {label: 'failed', tone: 'bad'},
+  inspect_error: {label: 'inspect error', tone: 'bad'},
+  recorded: {label: 'recorded', tone: 'info'},
+};
+
 function validationStatus(task) {
-  if (task?.inspect_error) return {label: 'inspect error', tone: 'bad'};
-  const v = task?.validation;
-  if (!v) return {label: 'not validated', tone: 'warn'};
-  if (task.validation_current === false || v.current === false || v.valid === false || v.stale === true) {
-    return {label: 'stale', tone: 'warn'};
-  }
-  if (v.passed === true || v.ok === true || v.exit_code === 0 || task.validation_current === true) {
-    return {label: 'valid', tone: 'ok'};
-  }
-  if (v.passed === false || v.ok === false) {
-    return {label: 'failed', tone: 'bad'};
-  }
-  return {label: String(v.status || 'recorded'), tone: 'info'};
+  const key =
+    task?.validation_status ||
+    (task?.inspect_error
+      ? 'inspect_error'
+      : !task?.validation
+        ? 'not_validated'
+        : task.validation_current === false
+          ? 'stale'
+          : 'valid');
+  return VALIDATION_BADGES[key] || {label: String(key), tone: 'info'};
 }
 
 function buildDiagnosticSummary(data) {
@@ -192,7 +198,6 @@ async function fetchDashboard(extraArgs) {
   const args = {};
   const trimmedCwd = cwdFilter.trim();
   if (trimmedCwd) args.cwd = trimmedCwd;
-  if (selectedTaskId) args.task_id = selectedTaskId;
   if (selectedJobId) args.job_id = selectedJobId;
   if (extraArgs && typeof extraArgs === 'object') {
     Object.assign(args, extraArgs);
@@ -377,12 +382,8 @@ function renderCodingTasksSection(data) {
       ['Task ID', 'State', 'Commits', 'Validation', 'Publish / Integrate'],
       rows,
       (taskId) => {
-        selectedTaskId = taskId;
-        if (hostCaps?.serverTools) {
-          fetchDashboard({task_id: taskId});
-        } else {
-          render();
-        }
+        selectedTaskId = selectedTaskId === taskId ? null : taskId;
+        render();
       },
     ),
   );
@@ -480,7 +481,18 @@ function renderJobsSection(data) {
           'div',
           {className: 'section-header'},
           el('strong', null, `Redacted Logs: ${logs.job_id}`),
-          el('button', {type: 'button', onClick: () => { selectedJobId = null; render(); }}, 'Close'),
+          el(
+            'button',
+            {
+              type: 'button',
+              onClick: () => {
+                selectedJobId = null;
+                if (snapshot) snapshot = {...snapshot, selected_job_logs: null};
+                render();
+              },
+            },
+            'Close',
+          ),
         ),
         el('div', {className: 'card-sub'}, 'stdout'),
         el('pre', null, stdoutText || '(empty)'),

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections import Counter
 from contextlib import ExitStack
 from copy import deepcopy
 from typing import Any
@@ -44,6 +45,8 @@ class DownstreamMCPManager:
         self._clients: dict[str, StdioMCPClient | HttpMCPClient] = {}
         self._configs: dict[str, DownstreamConfig] = {}
         self._tools: dict[str, DownstreamToolInfo] = {}  # namespaced_name -> info
+        self._client_tokens: dict[str, Any] = {}
+        self._catalog_seq: int = 0
         self._states: dict[str, DownstreamState] = {}
         self._errors: dict[str, str] = {}
 
@@ -137,6 +140,8 @@ class DownstreamMCPManager:
                 self._states[cfg.id] = DownstreamState.RUNNING
                 self._errors.pop(cfg.id, None)
                 self._register_tools(cfg, client)
+                if hasattr(client, "catalog_token"):
+                    self._client_tokens[cfg.id] = client.catalog_token()
 
             log.info(
                 "downstream manager: %r started (pid=%s, tools=%d)",
@@ -197,10 +202,13 @@ class DownstreamMCPManager:
             )
             replacement[namespaced] = info
         with self._catalog_lock:
-            self._tools = {
+            updated = {
                 name: info for name, info in self._tools.items()
                 if info.downstream_id != cfg.id
             } | replacement
+            if updated != self._tools:
+                self._tools = updated
+                self._catalog_seq += 1
 
     def stop_all(self, timeout: float = 15.0) -> None:
         """Stop started downstreams; deferred ones need no process cleanup."""
@@ -226,7 +234,10 @@ class DownstreamMCPManager:
                     self._states[ds_id] = DownstreamState.STOPPED
 
             with self._catalog_lock:
+                if self._tools:
+                    self._catalog_seq += 1
                 self._clients.clear()
+                self._client_tokens.clear()
                 self._tools.clear()
 
     # ── Tool aggregation ────────────────────────────────────────
@@ -252,24 +263,43 @@ class DownstreamMCPManager:
             if cfg.enabled and cfg.lazy_start:
                 self._start_one(cfg)
 
+    def sync_catalog(self, *, start_lazy: bool = False) -> int:
+        """Synchronize changed client catalogs and return the monotonic catalog sequence."""
+        if start_lazy:
+            self.activate_all_lazy()
+
+        with self._catalog_lock:
+            for ds_id, client in self._clients.items():
+                cfg = self._configs.get(ds_id)
+                if cfg is None:
+                    continue
+                try:
+                    token = client.catalog_token() if hasattr(client, "catalog_token") else None
+                    if token is None or self._client_tokens.get(ds_id) != token:
+                        self._register_tools(cfg, client)
+                        if token is not None:
+                            self._client_tokens[ds_id] = token
+                except Exception as exc:
+                    self._states[ds_id] = DownstreamState.DEGRADED
+                    self._errors[ds_id] = f"catalog_refresh_failed:{type(exc).__name__}"
+                    self._client_tokens.pop(ds_id, None)
+                    filtered = {
+                        name: info for name, info in self._tools.items()
+                        if info.downstream_id != ds_id
+                    }
+                    if filtered != self._tools:
+                        self._tools = filtered
+                        self._catalog_seq += 1
+            return self._catalog_seq
+
     def get_tools(self, *, start_lazy: bool = False) -> list[DownstreamToolInfo]:
         """Return registered tools, optionally starting deferred integrations.
 
         The default is deliberately non-starting so process startup and health
         reporting never launch lazy children. Tool-catalog requests opt in.
         """
-        if start_lazy:
-            self.activate_all_lazy()
-
+        self.sync_catalog(start_lazy=start_lazy)
         with self._catalog_lock:
-            for ds_id, client in self._clients.items():
-                try:
-                    self._register_tools(self._configs[ds_id], client)
-                except Exception as exc:
-                    self._states[ds_id] = DownstreamState.DEGRADED
-                    self._errors[ds_id] = f"catalog_refresh_failed:{type(exc).__name__}"
-                    self._tools = {name: info for name, info in self._tools.items()
-                                   if info.downstream_id != ds_id}
             return deepcopy(list(self._tools.values()))
 
     def has_tool(self, namespaced_name: str) -> bool:
@@ -287,7 +317,10 @@ class DownstreamMCPManager:
         Raises StdioMCPClientError on failure.
         """
         self.activate_lazy(namespaced_name)
-        self.get_tools()
+        if "get_tools" in self.__dict__:
+            self.get_tools()
+        else:
+            self.sync_catalog()
         with self._catalog_lock:
             info = self._tools.get(namespaced_name)
             if (expected_tool is not None and info is not None
@@ -314,8 +347,8 @@ class DownstreamMCPManager:
                 f"Downstream {info.downstream_id!r} is unavailable: {detail}"
             )
 
-        cfg = self._configs[info.downstream_id]
-        if info.original_name == "capability_call" and cfg.transport == "http":
+        cfg = self._configs.get(info.downstream_id)
+        if cfg is not None and info.original_name == "capability_call" and cfg.transport == "http":
             target = arguments.get("name") if isinstance(arguments, dict) else None
             if target not in (cfg.allow_capability_targets or []):
                 raise StdioMCPClientError("capability_target_not_allowed")
@@ -337,7 +370,9 @@ class DownstreamMCPManager:
 
     def get_status(self) -> dict[str, Any]:
         """Return aggregated status for all downstream MCPs."""
-        tools = self.get_tools()
+        self.sync_catalog()
+        with self._catalog_lock:
+            tool_counts = Counter(t.downstream_id for t in self._tools.values())
         statuses: list[dict[str, Any]] = []
         for ds_id, cfg in self._configs.items():
             client = self._clients.get(ds_id)
@@ -359,10 +394,7 @@ class DownstreamMCPManager:
                 enabled=cfg.enabled,
                 state=state,
                 pid=client.pid if client else None,
-                tool_count=sum(
-                    1 for t in tools
-                    if t.downstream_id == ds_id
-                ),
+                tool_count=tool_counts.get(ds_id, 0),
                 last_error=last_error,
                 started_at=client.started_at if client else None,
             )

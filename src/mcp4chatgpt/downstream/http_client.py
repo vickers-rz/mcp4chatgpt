@@ -182,6 +182,16 @@ class HttpMCPClient:
                 threading.Thread(target=self._refresh_catalog, daemon=True).start()
             return deepcopy(self._snapshot)
 
+    def catalog_token(self) -> str:
+        """Return cached snapshot identity without copying tool schemas."""
+        with self._catalog_lock:
+            if not self._running or self._snapshot is None:
+                raise StdioMCPClientError("http_downstream_not_running")
+            if not self._refreshing and time.monotonic() >= self._refresh_after:
+                self._refreshing = True
+                threading.Thread(target=self._refresh_catalog, daemon=True).start()
+            return self._snapshot[0]
+
     def _refresh_catalog(self) -> None:
         try:
             self.catalog_snapshot()

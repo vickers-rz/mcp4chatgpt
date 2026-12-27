@@ -7,6 +7,7 @@ These profiles enforce least-privilege boundaries on the server through
 """
 from __future__ import annotations
 
+import functools
 import re
 
 PROFILE_FULL = "full"
@@ -107,6 +108,7 @@ def parse_static_client_profiles(raw: str) -> tuple[tuple[str, str], ...]:
     return tuple(profiles.items())
 
 
+@functools.lru_cache(maxsize=128)
 def profile_for_principal(
     client_id: str,
     static_client_profiles: tuple[tuple[str, str], ...],
