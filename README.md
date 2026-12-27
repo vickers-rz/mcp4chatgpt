@@ -245,9 +245,45 @@ and issues 24-hour access tokens. This registration path works independently
 of Client ID Metadata Documents (CIMD). OAuth clients currently need to
 reauthorize when a token expires.
 
+### Local stdio desktop pilot (co-te + Computer Use)
+
+The [desktop stdio plugin](deploy/antigravity/mcp4chatgpt-desktop) is a
+separate, opt-in local entrypoint that runs without starting the HTTP service
+on `8766` and requires no HTTP bearer token. It launches a single lightweight
+Python process (`python -s -m mcp4chatgpt.desktop_stdio`) with zero Node/`npx`
+subprocesses, exposing 14 tools: 4 core `co-te` terminal/context tools
+(`terminal_list_supported_apps`, `app_get_context`, `terminal_run_command`,
+`terminal_send_input`) and 10 window-scoped `computer_*` tools
+(`computer_permissions`, `computer_list_apps`, `computer_get_state`,
+`computer_screenshot`, `computer_launch_app`, `computer_activate_window`,
+`computer_click`, `computer_press_key`, `computer_type_text`,
+`computer_type_keyboard`).
+
+- Startup and `tools/list` use only Python stdlib and static tool schemas
+  (no `ToolRegistry`, `jsonschema`, `PyMuPDF`, or downstream MCP manager).
+- `.env` parsing is strictly allowlisted to non-secret desktop keys; master
+  secrets (`MCP_AUTH_SECRET`, `MCP_STATIC_*`, API keys, TLS paths) are never
+  loaded.
+- `co-te` loads lazily in-process, and native Swift AX / CUA helpers start
+  only on the first `computer_*` call. An idle reaper terminates owned helpers
+  after `MCP_DESKTOP_IDLE_SEC` (default `120` seconds) while strictly
+  protecting in-flight calls and the 45-second snapshot window. `stdin` EOF
+  stops any owned helpers created by this process without touching other
+  sessions.
+- **Intentional boundary**: everyday logged-in Chrome Extension automation is
+  not bundled in `mcp4chatgpt-desktop` and continues through the running local
+  HTTP service (`http://127.0.0.1:8766/mcp`).
+
+Validate and install when ready:
+
+```sh
+agy plugin validate deploy/antigravity/mcp4chatgpt-desktop --strict
+agy plugin install deploy/antigravity/mcp4chatgpt-desktop
+```
+
 ### Tool availability, security, and MCP Apps
 
-Both plugins configure `enabledTools` with the 23 host-complementary
+Both HTTP plugins configure `enabledTools` with the 23 host-complementary
 `antigravity` tools (status dashboard, logged-in Chrome reading/archiving,
 knowledge store, read-only job/worktree/coding-task inspection, and PDF
 read/search) and eagerly load `server_info` and `status_dashboard`.
@@ -256,6 +292,16 @@ server independently enforces `MCP_STATIC_CLIENT_PROFILES` through
 `CallContext.allowed_tools` on `tools/list`, direct `tools/call`, aliases, and
 `capability_call`. Antigravity App 2.43.1 may still display the server's
 advertised tools in plugin details, while the agent sees only `enabledTools`.
+
+For loopback-only interactive Chrome Extension workflows while the HTTP service
+is running, you can opt in by mapping the local static client to the
+`antigravity_local` profile in `MCP_STATIC_CLIENT_PROFILES` (for example,
+`antigravity-local=antigravity_local,antigravity-https=antigravity`). This
+adds the 11 interactive extension tools (`ext_list_tabs`, `ext_get_active_tab`,
+`ext_get_dom`, `ext_get_element_state`, `ext_get_selection`, `ext_screenshot`,
+`ext_navigate`, `ext_click_element`, `ext_fill_input`, `ext_run_js`,
+`ext_listen_changes` — 34 tools total) while keeping remote HTTPS restricted
+to the 23 read/knowledge tools and keeping shell/file/desktop tools blocked.
 
 The `status_dashboard` tool ships a read-only, single-file `ui://` MCP App
 (`ui://mcp4chatgpt/status-dashboard.html`, MIME `text/html;profile=mcp-app`)

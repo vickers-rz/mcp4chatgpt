@@ -14,6 +14,7 @@ PROFILE_FULL = "full"
 PROFILE_PROBE = "probe"
 PROFILE_WEB_KNOWLEDGE = "web_knowledge"
 PROFILE_ANTIGRAVITY = "antigravity"
+PROFILE_ANTIGRAVITY_LOCAL = "antigravity_local"
 
 _CLIENT_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
@@ -70,11 +71,28 @@ ANTIGRAVITY_TOOLS: frozenset[str] = frozenset({
     "pdf_search_text",
 })
 
+ANTIGRAVITY_LOCAL_EXT_TOOLS: frozenset[str] = frozenset({
+    "ext_list_tabs",
+    "ext_get_active_tab",
+    "ext_get_dom",
+    "ext_get_element_state",
+    "ext_get_selection",
+    "ext_screenshot",
+    "ext_navigate",
+    "ext_click_element",
+    "ext_fill_input",
+    "ext_run_js",
+    "ext_listen_changes",
+})
+
+ANTIGRAVITY_LOCAL_TOOLS: frozenset[str] = ANTIGRAVITY_TOOLS | ANTIGRAVITY_LOCAL_EXT_TOOLS
+
 CLIENT_PROFILE_ALLOWLISTS: dict[str, frozenset[str] | None] = {
     PROFILE_FULL: None,
     PROFILE_PROBE: PROBE_TOOLS,
     PROFILE_WEB_KNOWLEDGE: WEB_KNOWLEDGE_TOOLS,
     PROFILE_ANTIGRAVITY: ANTIGRAVITY_TOOLS,
+    PROFILE_ANTIGRAVITY_LOCAL: ANTIGRAVITY_LOCAL_TOOLS,
 }
 
 VALID_CLIENT_PROFILES: frozenset[str] = frozenset(CLIENT_PROFILE_ALLOWLISTS)

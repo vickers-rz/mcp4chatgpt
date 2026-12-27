@@ -37,6 +37,8 @@ _request_seq = 0
 _session_id = ""
 _snapshots: dict[str, dict[str, Any]] = {}
 _active_deadline: float | None = None
+_in_flight = 0
+_last_activity_at = 0.0
 
 
 def _remaining_timeout(requested: float) -> float:
@@ -354,12 +356,17 @@ def _ensure_started() -> None:
     _session_id = "mcp4chatgpt-" + uuid.uuid4().hex
 
 
+def is_running() -> bool:
+    return _process is not None and _process.poll() is None
+
+
 def stop() -> None:
-    global _process, _session_id, _read_buffer
+    global _process, _session_id, _read_buffer, _last_activity_at
     with _lock:
         process = _process
         _process = None
         _session_id = ""
+        _last_activity_at = 0.0
         _read_buffer.clear()
         _snapshots.clear()
         if process is None:
@@ -380,6 +387,29 @@ def stop() -> None:
                         process.kill()
                     except Exception:
                         pass
+
+
+def stop_if_idle(idle_seconds: float = 120.0) -> bool:
+    """Stop the owned CUA process only when idle and no fresh snapshot remains."""
+    if idle_seconds <= 0 or not _lock.acquire(blocking=False):
+        return False
+    try:
+        if _in_flight > 0:
+            return False
+        if _process is None or _process.poll() is not None:
+            if _process is not None:
+                stop()
+            return False
+        now = time.monotonic()
+        if _last_activity_at > 0 and (now - _last_activity_at) < idle_seconds:
+            return False
+        _prune_snapshots()
+        if _snapshots:
+            return False
+        stop()
+        return True
+    finally:
+        _lock.release()
 
 
 atexit.register(stop)
@@ -1096,13 +1126,14 @@ def _call_locked(operation: str, args: dict[str, Any], *, effectful: bool = Fals
     raise CUABackendError("cua_operation_unsupported", fallback_allowed=True)
 
 def call(operation: str, args: dict[str, Any], *, effectful: bool = False) -> dict[str, Any]:
-    global _active_deadline
+    global _active_deadline, _in_flight, _last_activity_at
     # Window selection and the subsequent Sky observation/action are one
     # transaction. The RLock is re-entrant because _call_js also uses it.
     call_started = time.monotonic()
     acquired = _lock.acquire(timeout=IO_TIMEOUT)
     if not acquired:
         raise CUABackendError("cua_timeout", "not_started", fallback_allowed=not effectful)
+    _in_flight += 1
     try:
         _active_deadline = call_started + IO_TIMEOUT
         try:
@@ -1113,4 +1144,6 @@ def call(operation: str, args: dict[str, Any], *, effectful: bool = False) -> di
             raise
     finally:
         _active_deadline = None
+        _in_flight -= 1
+        _last_activity_at = time.monotonic()
         _lock.release()

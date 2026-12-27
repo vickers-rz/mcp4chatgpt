@@ -22,11 +22,15 @@ from typing import Any
 
 IO_TIMEOUT = 30.0
 MAX_LINE = 12 * 1024 * 1024
+SNAPSHOT_TTL = 45.0
 HELPER_APP_NAME = "MCP4ChatGPT Computer Use"
 HELPER_BUNDLE_ID = "uk.runzhe.mcp4chatgpt.computeruse"
 HELPER_EXECUTABLE = "mcp4chatgpt-computer-use"
 _lock = threading.RLock()
 _process: subprocess.Popen[bytes] | None = None
+_in_flight = 0
+_last_activity_at = 0.0
+_last_snapshot_at = 0.0
 
 
 class ComputerBackendError(RuntimeError):
@@ -495,10 +499,16 @@ def _binary() -> Path:
     return binary
 
 
+def is_running() -> bool:
+    return _process is not None and _process.poll() is None
+
+
 def stop() -> None:
-    global _process
+    global _process, _last_activity_at, _last_snapshot_at
     with _lock:
         proc, _process = _process, None
+        _last_activity_at = 0.0
+        _last_snapshot_at = 0.0
         if proc is None:
             return
         if proc.poll() is None:
@@ -513,12 +523,34 @@ def stop() -> None:
                 stream.close()
 
 
+def stop_if_idle(idle_seconds: float = 120.0) -> bool:
+    """Stop the owned helper only when idle and past the 45s snapshot TTL."""
+    if idle_seconds <= 0 or not _lock.acquire(blocking=False):
+        return False
+    try:
+        if _in_flight > 0:
+            return False
+        if _process is None or _process.poll() is not None:
+            if _process is not None:
+                stop()
+            return False
+        now = time.monotonic()
+        if _last_activity_at > 0 and (now - _last_activity_at) < idle_seconds:
+            return False
+        if _last_snapshot_at > 0 and (now - _last_snapshot_at) < SNAPSHOT_TTL:
+            return False
+        stop()
+        return True
+    finally:
+        _lock.release()
+
+
 atexit.register(stop)
 
 
 def call(operation: str, args: dict[str, Any], *, effectful: bool = False) -> dict[str, Any]:
     """Bound both write and read; never replay an uncertain dispatched operation."""
-    global _process
+    global _process, _in_flight, _last_activity_at, _last_snapshot_at
     if platform.system() != "Darwin":
         raise ComputerBackendError("unsupported_platform")
     request_id = uuid.uuid4().hex
@@ -527,6 +559,7 @@ def call(operation: str, args: dict[str, Any], *, effectful: bool = False) -> di
         raise ComputerBackendError("request_too_large")
     if not _lock.acquire(timeout=IO_TIMEOUT):
         raise ComputerBackendError("helper_busy")
+    _in_flight += 1
     dispatched = False
 
     def failure(code: str) -> ComputerBackendError:
@@ -597,6 +630,15 @@ def call(operation: str, args: dict[str, Any], *, effectful: bool = False) -> di
             raise ComputerBackendError(error, effect)
         if response.get("ok") is not True or not isinstance(response.get("result"), dict):
             raise failure("helper_protocol_error")
-        return response["result"]
+        result = response["result"]
+        if (
+            operation in {"get_state", "screenshot", "screenshot_display"}
+            or "snapshot_id" in result
+            or "display_snapshot_id" in result
+        ):
+            _last_snapshot_at = time.monotonic()
+        return result
     finally:
+        _in_flight -= 1
+        _last_activity_at = time.monotonic()
         _lock.release()

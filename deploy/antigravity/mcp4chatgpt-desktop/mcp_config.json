@@ -1,0 +1,34 @@
+{
+  "mcpServers": {
+    "desktop": {
+      "command": "/bin/bash",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/start.sh"
+      ],
+      "enabledTools": [
+        "terminal_list_supported_apps",
+        "app_get_context",
+        "terminal_run_command",
+        "terminal_send_input",
+        "computer_permissions",
+        "computer_list_apps",
+        "computer_get_state",
+        "computer_screenshot",
+        "computer_launch_app",
+        "computer_activate_window",
+        "computer_click",
+        "computer_press_key",
+        "computer_type_text",
+        "computer_type_keyboard"
+      ],
+      "tools": {
+        "terminal_list_supported_apps": {
+          "eager": true
+        },
+        "computer_list_apps": {
+          "eager": true
+        }
+      }
+    }
+  }
+}

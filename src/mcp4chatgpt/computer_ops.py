@@ -257,3 +257,19 @@ def type_keyboard(config: Config, args: dict[str, Any]) -> dict[str, Any]:
         text=text,
         pid=args.get("pid"),
     )
+
+
+def any_backend_running() -> bool:
+    return computer_backend.is_running() or computer_cua_backend.is_running()
+
+
+def stop_idle_backends(idle_seconds: float = 120.0) -> dict[str, bool]:
+    return {
+        "native": computer_backend.stop_if_idle(idle_seconds),
+        "cua": computer_cua_backend.stop_if_idle(idle_seconds),
+    }
+
+
+def stop_all_backends() -> None:
+    computer_cua_backend.stop()
+    computer_backend.stop()

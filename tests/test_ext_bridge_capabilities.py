@@ -66,3 +66,123 @@ def test_command_support_distinguishes_legacy_missing_and_present() -> None:
             {"supported_commands": ["list_tabs", "get_element_state"]},
         ):
             assert ext_bridge.command_support("get_element_state") is True
+
+
+def test_replaced_connection_cleanup_does_not_cancel_new_generation_pending() -> None:
+    import asyncio
+
+    class _FakeWebSocket:
+        def __init__(
+            self,
+            auth_msg: dict[str, object],
+            gate: asyncio.Event | None = None,
+            cleanup_gate: asyncio.Event | None = None,
+        ) -> None:
+            self._messages: list[str] = [json.dumps(auth_msg)]
+            self._gate = gate
+            self._cleanup_gate = cleanup_gate
+            self.sent: list[dict[str, object]] = []
+            self.closed = False
+            self.remote_address = ("127.0.0.1", 12345)
+
+        async def recv(self) -> str:
+            return self._messages.pop(0)
+
+        async def send(self, payload: str) -> None:
+            self.sent.append(json.loads(payload))
+
+        async def close(self, code: int = 1000, reason: str = "") -> None:
+            self.closed = True
+            if self._gate is not None:
+                self._gate.set()
+
+        def __aiter__(self) -> "_FakeWebSocket":
+            return self
+
+        async def __anext__(self) -> str:
+            if self._gate is not None:
+                await self._gate.wait()
+            if self._cleanup_gate is not None:
+                await self._cleanup_gate.wait()
+            raise StopAsyncIteration
+
+    async def _run() -> None:
+        token = ext_bridge._derive_token("test-secret-for-race")
+        ws1_gate = asyncio.Event()
+        ws1_cleanup_gate = asyncio.Event()
+        ws2_gate = asyncio.Event()
+        ws1 = _FakeWebSocket(
+            {"type": "auth", "token": token, "version": "1.0.5", "protocolRevision": 2},
+            gate=ws1_gate,
+            cleanup_gate=ws1_cleanup_gate,
+        )
+        ws2 = _FakeWebSocket(
+            {"type": "auth", "token": token, "version": "1.0.5", "protocolRevision": 2},
+            gate=ws2_gate,
+        )
+        loop = asyncio.get_running_loop()
+        orig_state = (
+            ext_bridge._loop,
+            ext_bridge._websocket,
+            ext_bridge._connected_at,
+            ext_bridge._connection_generation,
+            dict(ext_bridge._client_info),
+            dict(ext_bridge._pending),
+            ext_bridge._bridge_token,
+        )
+        ext_bridge._loop = loop
+        ext_bridge._websocket = None
+        ext_bridge._pending.clear()
+        ext_bridge._bridge_token = token
+        try:
+            task1 = asyncio.create_task(ext_bridge._handler(ws1))
+            for _ in range(20):
+                if ext_bridge._websocket is ws1:
+                    break
+                await asyncio.sleep(0.01)
+            assert ext_bridge._websocket is ws1
+
+            old_future: asyncio.Future[object] = loop.create_future()
+            ext_bridge._pending["old-req"] = old_future
+
+            # Accept replacement connection ws2 while ws1's finally cleanup is still pending.
+            task2 = asyncio.create_task(ext_bridge._handler(ws2))
+            for _ in range(20):
+                if ext_bridge._websocket is ws2:
+                    break
+                await asyncio.sleep(0.01)
+            assert ext_bridge._websocket is ws2
+            assert ws1.closed is True
+            assert old_future.done() is True
+            assert "disconnected" in str(old_future.exception()).lower()
+
+            # Schedule a new request on ws2 BEFORE task1 finishes its finally block.
+            assert task1.done() is False
+            new_future: asyncio.Future[object] = loop.create_future()
+            ext_bridge._pending["new-req"] = new_future
+
+            ws1_cleanup_gate.set()
+            await task1  # old generation exits; must NOT cancel ws2's pending future.
+            assert ext_bridge._websocket is ws2
+            assert new_future.done() is False
+            assert "new-req" in ext_bridge._pending
+
+            new_future.set_result({"ok": True})
+            ws2_gate.set()
+            await task2
+            assert ext_bridge._websocket is None
+        finally:
+            (
+                ext_bridge._loop,
+                ext_bridge._websocket,
+                ext_bridge._connected_at,
+                ext_bridge._connection_generation,
+                client_info,
+                pending,
+                ext_bridge._bridge_token,
+            ) = orig_state
+            ext_bridge._client_info = client_info
+            ext_bridge._pending.clear()
+            ext_bridge._pending.update(pending)
+
+    asyncio.run(_run())

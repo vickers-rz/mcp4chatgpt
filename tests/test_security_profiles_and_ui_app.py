@@ -89,12 +89,16 @@ def test_origin_normalization_and_profile_parsing():
         normalize_origin("javascript:alert(1)")
 
     parsed = client_profiles.parse_static_client_profiles(
-        "antigravity-local=antigravity, default=probe"
+        "antigravity-local=antigravity_local, antigravity-https=antigravity, default=probe"
     )
-    assert client_profiles.profile_for_principal("static-mcp:antigravity-local", parsed) == "antigravity"
+    assert client_profiles.profile_for_principal("static-mcp:antigravity-local", parsed) == "antigravity_local"
+    assert client_profiles.profile_for_principal("static-mcp:antigravity-https", parsed) == "antigravity"
     assert client_profiles.profile_for_principal("static-mcp:other", parsed) == "probe"
     assert client_profiles.profile_for_principal("static-mcp", parsed) == "probe"
     assert client_profiles.profile_for_principal("oauth-client-1", parsed) == "full"
+    assert len(client_profiles.ANTIGRAVITY_TOOLS) == 23
+    assert len(client_profiles.ANTIGRAVITY_LOCAL_EXT_TOOLS) == 11
+    assert len(client_profiles.ANTIGRAVITY_LOCAL_TOOLS) == 34
 
     with pytest.raises(ValueError):
         client_profiles.parse_static_client_profiles("bad=unknown_profile")
@@ -531,4 +535,88 @@ def test_knowledge_descriptions_have_clear_routing_boundaries(tmp_path):
         desc = registry.tools[name].description
         assert desc.startswith("Use when "), f"{name} description should start with 'Use when '"
         assert len(desc) >= 60, f"{name} description too terse: {desc!r}"
+
+
+def test_antigravity_local_profile_allows_interactive_ext_but_blocks_host_exec(tmp_path, monkeypatch):
+    monkeypatch.setenv("MCP_EXT_ASYNC_JOBS_ENABLED", "1")
+    agy_remote_token = "r" * 40
+    agy_local_token = "l" * 40
+    config = replace(
+        make_config(tmp_path),
+        static_mcp_clients=(
+            ("agy-remote", agy_remote_token),
+            ("agy-local", agy_local_token),
+        ),
+        static_client_profiles=(
+            ("agy-remote", "antigravity"),
+            ("agy-local", "antigravity_local"),
+        ),
+        tool_exposure="compact",
+        computer_mode="interact",
+        computer_allowed_apps=("*",),
+    )
+    server = create_server(config)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    mcp_url = f"http://{host}:{port}/mcp"
+    try:
+        # Remote antigravity profile (23 tools) still blocks interactive ext_* tools.
+        _, _, remote_list = _mcp_post(
+            mcp_url, {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}, token=agy_remote_token
+        )
+        assert {t["name"] for t in remote_list["result"]["tools"]} == client_profiles.ANTIGRAVITY_TOOLS
+        for blocked_name, blocked_args in (
+            ("ext_list_tabs", {}),
+            ("ext_click_element", {"selector": "#btn"}),
+            ("capability_call", {"name": "ext_click_element", "arguments": {"selector": "#btn"}}),
+        ):
+            _, _, err_resp = _mcp_post(
+                mcp_url,
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": blocked_name, "arguments": blocked_args}},
+                token=agy_remote_token,
+            )
+            assert "error" in err_resp
+            assert "capability_not_allowed" in err_resp["error"]["message"]
+
+        # Local antigravity_local profile (34 tools) allows interactive ext_* admission
+        # while still blocking shell/file/desktop/ext_start_js_job tools.
+        _, _, local_list = _mcp_post(
+            mcp_url, {"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}}, token=agy_local_token
+        )
+        local_names = {t["name"] for t in local_list["result"]["tools"]}
+        assert local_names == client_profiles.ANTIGRAVITY_LOCAL_TOOLS
+        assert len(local_names) == 34
+
+        for allowed_name, allowed_args in (
+            ("ext_list_tabs", {}),
+            ("ext_click_element", {"selector": "#btn"}),
+        ):
+            _, _, resp = _mcp_post(
+                mcp_url,
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": allowed_name, "arguments": allowed_args}},
+                token=agy_local_token,
+            )
+            assert "error" in resp
+            assert "capability_not_allowed" not in resp["error"]["message"]
+            assert "not connected" in resp["error"]["message"].lower() or "not running" in resp["error"]["message"].lower()
+
+        for blocked_name, blocked_args in (
+            ("local_run_command", {"command": "echo nope"}),
+            ("local_write_file", {"path": str(tmp_path / "x.txt"), "content": "x"}),
+            ("computer_click", {"app_id": "com.apple.Terminal", "window_id": "w1", "snapshot_id": "s1", "element_id": "e1"}),
+            ("terminal_run_command", {"command": "echo nope"}),
+            ("ext_start_js_job", {"code": "1+1"}),
+        ):
+            _, _, err_resp = _mcp_post(
+                mcp_url,
+                {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": blocked_name, "arguments": blocked_args}},
+                token=agy_local_token,
+            )
+            assert "error" in err_resp
+            assert "capability_not_allowed" in err_resp["error"]["message"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(5)
 

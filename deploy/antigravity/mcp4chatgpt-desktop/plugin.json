@@ -1,0 +1,12 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "mcp4chatgpt-desktop",
+  "displayName": "MCP4ChatGPT Desktop",
+  "version": "0.3.0",
+  "description": "Lightweight local stdio plugin for visible macOS terminal (co-te) and window-scoped Computer Use (Accessibility / CUA) without starting the HTTP service.",
+  "suggestedPrompts": [
+    "List supported macOS terminal and editor apps via co-te.",
+    "Inspect running allowlisted macOS apps and read a window's Accessibility state.",
+    "Run a visible command in Terminal.app and read back the terminal context."
+  ]
+}

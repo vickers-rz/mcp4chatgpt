@@ -120,14 +120,11 @@ async def _handler(websocket: Any) -> None:
         return
 
     # --- Accept; close previous connection if any ---------------------------
-    old = _websocket
-    if old is not None:
-        try:
-            await old.close(1001, "replaced by new connection")
-        except Exception:
-            pass
-
     with _bridge_lock:
+        old = _websocket
+        stale_pending = list(_pending.values()) if old is not None else []
+        if old is not None:
+            _pending.clear()
         _websocket = websocket
         _connected_at = time.time()
         _connection_generation = uuid.uuid4().hex
@@ -139,6 +136,16 @@ async def _handler(websocket: Any) -> None:
             "supported_commands": supported_commands,
             "capabilities_advertised": supported_commands is not None,
         }
+
+    for fut in stale_pending:
+        if not fut.done():
+            fut.set_exception(RuntimeError("Extension disconnected"))
+
+    if old is not None:
+        try:
+            await old.close(1001, "replaced by new connection")
+        except Exception:
+            pass
 
     log.info("ext_bridge: extension connected (version=%s)", _client_info.get("version"))
 
@@ -178,17 +185,22 @@ async def _handler(websocket: Any) -> None:
     except Exception as exc:
         log.info("ext_bridge: connection closed: %s", exc)
     finally:
+        was_active = False
+        stale_pending: list[asyncio.Future[Any]] = []
         with _bridge_lock:
             if _websocket is websocket:
+                was_active = True
                 _websocket = None
                 _connected_at = None
                 _connection_generation = None
                 _client_info = {}
-        # Cancel all pending futures
-        for fut in list(_pending.values()):
-            if not fut.done():
-                fut.set_exception(RuntimeError("Extension disconnected"))
-        _pending.clear()
+                stale_pending = list(_pending.values())
+                _pending.clear()
+        if was_active:
+            # Cancel only pending futures owned by the disconnecting generation.
+            for fut in stale_pending:
+                if not fut.done():
+                    fut.set_exception(RuntimeError("Extension disconnected"))
         log.info("ext_bridge: extension disconnected")
 
 
