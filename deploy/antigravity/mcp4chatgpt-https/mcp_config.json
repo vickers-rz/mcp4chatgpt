@@ -1,0 +1,21 @@
+{
+  "mcpServers": {
+    "gateway": {
+      "serverUrl": "https://mcp.runzhe.uk/mcp",
+      "headers": {
+        "Authorization": "Bearer ${MCP4CHATGPT_TOKEN}"
+      },
+      "variables": [
+        {
+          "name": "MCP4CHATGPT_TOKEN",
+          "title": "MCP4ChatGPT access token",
+          "description": "Enter the token provisioned for Antigravity on this MCP4ChatGPT server."
+        }
+      ],
+      "enabledTools": ["server_info"],
+      "tools": {
+        "server_info": {"eager": true}
+      }
+    }
+  }
+}

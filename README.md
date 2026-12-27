@@ -185,14 +185,14 @@ plain `restart`, which only restarts the MCP service and Cloudflare Tunnel.
 
 ## Google Antigravity
 
-Open this checkout as a project in the Antigravity App and select **This
-computer**. The workspace discovers the plugin in
-[`.agents/plugins/mcp4chatgpt`](.agents/plugins/mcp4chatgpt) after you trust
-the project. The plugin connects to the running MCP4ChatGPT service at
-`http://127.0.0.1:8766/mcp` and requests `server_info` for the initial check.
-This configuration uses the server's optional loopback access setting
-when it is already enabled. For services that require authentication, supply a
-separate bearer credential in your private Antigravity configuration.
+### Local desktop setup
+
+Open this checkout as a trusted project in the Antigravity App and select
+**This computer**. The [workspace plugin](.agents/plugins/mcp4chatgpt)
+connects to the running service at `http://127.0.0.1:8766/mcp` and assumes
+that local loopback access is already enabled with `MCP_LOCAL_AUTH_DISABLED=true`.
+Use this profile on the same computer as the service. Use the authenticated
+HTTPS profile below when the deployment requires credentials.
 
 Run `curl -fsS http://127.0.0.1:8766/health` to check the service and
 `agy plugin validate .agents/plugins/mcp4chatgpt` to validate the package.
@@ -208,11 +208,45 @@ To verify a call from the Antigravity App:
    message box.
 3. After the chip, enter “Call `server_info` once and return the service name
    and version,” then send the message. A successful call returns
-   `mcp4chatgpt` and its running version.
+   `mcp4chatgpt` and its running version. The service audit log records a
+   successful `tool_call` for `server_info`.
 
-Antigravity App 2.43.1 displayed all advertised tools in the plugin details
-despite the `enabledTools` entry. The MCP service applies its own authorization
-to incoming tool calls.
+### Authenticated HTTPS setup
+
+The [HTTPS plugin](deploy/antigravity/mcp4chatgpt-https) is an opt-in install.
+Its `serverUrl` must match the deployed MCP resource URL, including the
+`/mcp` path. The bundled value is `https://mcp.runzhe.uk/mcp`.
+
+1. Provision a dedicated named token for Antigravity using
+   [`MCP_STATIC_CLIENTS`](#optional-static-mcp-token).
+2. Run `agy plugin validate deploy/antigravity/mcp4chatgpt-https` and
+   `agy plugin install deploy/antigravity/mcp4chatgpt-https`.
+3. In **Plugins > Installed**, enable **MCP4ChatGPT HTTPS** and supply the
+   token in its setup dialog. The plugin sends it in the Authorization header.
+4. In a fresh conversation, select the **MCP4ChatGPT HTTPS** plugin using the
+   `@` menu and run the same `server_info` check.
+
+For an OAuth client, use the canonical HTTPS URL from the server's protected
+resource metadata. The metadata is derived from `MCP_PUBLIC_BASE_URL`,
+so using a loopback URL with a deployment configured for a public origin
+causes a resource mismatch. The server uses dynamic client registration
+and issues 24-hour access tokens. This registration path works independently
+of Client ID Metadata Documents (CIMD). OAuth clients currently need to
+reauthorize when a token expires.
+
+### Tool availability and compatibility
+
+Both plugins set `enabledTools` to `server_info` and register that tool
+eagerly. Antigravity App 2.43.1 still lists the server's advertised tools in
+the plugin details. `enabledTools` governs the tools presented to the agent.
+In a fresh desktop session using the local plugin, `server_info` ran
+successfully and the allowlist filtered out `capability_get`. The MCP service
+authorizes requests separately.
+
+These plugins provide standard MCP tools and text or structured results.
+Interactive MCP Apps require a `ui://` resource. The service currently
+validates the Host header and has server-side gaps for MCP `ping` and HTTP
+`Origin` validation.
 
 ## ChatGPT Connector
 

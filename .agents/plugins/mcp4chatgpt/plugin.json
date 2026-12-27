@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "mcp4chatgpt",
   "displayName": "MCP4ChatGPT",
-  "version": "0.1.0",
-  "description": "Connects Antigravity to the MCP4ChatGPT service on this computer.",
+  "version": "0.3.0",
+  "description": "Connects Antigravity to a running MCP4ChatGPT service over loopback.",
   "suggestedPrompts": [
     "Call MCP4ChatGPT server_info and report the service name and version."
   ]

@@ -1,0 +1,10 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "mcp4chatgpt-https",
+  "displayName": "MCP4ChatGPT HTTPS",
+  "version": "0.3.0",
+  "description": "Connects Antigravity to an authenticated MCP4ChatGPT service over HTTPS.",
+  "suggestedPrompts": [
+    "Call MCP4ChatGPT HTTPS server_info and report the service name and version."
+  ]
+}
