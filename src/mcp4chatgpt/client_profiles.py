@@ -96,6 +96,7 @@ CLIENT_PROFILE_ALLOWLISTS: dict[str, frozenset[str] | None] = {
 }
 
 VALID_CLIENT_PROFILES: frozenset[str] = frozenset(CLIENT_PROFILE_ALLOWLISTS)
+LOOPBACK_ONLY_PROFILES: frozenset[str] = frozenset({PROFILE_ANTIGRAVITY_LOCAL})
 
 
 def parse_static_client_profiles(raw: str) -> tuple[tuple[str, str], ...]:
@@ -150,3 +151,11 @@ def allowed_tools_for_principal(
     """Return the server-side tool allowlist for a principal, or None for full access."""
     profile = profile_for_principal(client_id, static_client_profiles)
     return CLIENT_PROFILE_ALLOWLISTS[profile]
+
+
+def is_loopback_only_principal(
+    client_id: str,
+    static_client_profiles: tuple[tuple[str, str], ...],
+) -> bool:
+    """Return True when the principal's profile requires direct loopback transport."""
+    return profile_for_principal(client_id, static_client_profiles) in LOOPBACK_ONLY_PROFILES

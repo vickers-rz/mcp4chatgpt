@@ -296,12 +296,20 @@ advertised tools in plugin details, while the agent sees only `enabledTools`.
 For loopback-only interactive Chrome Extension workflows while the HTTP service
 is running, you can opt in by mapping the local static client to the
 `antigravity_local` profile in `MCP_STATIC_CLIENT_PROFILES` (for example,
-`antigravity-local=antigravity_local,antigravity-https=antigravity`). This
-adds the 11 interactive extension tools (`ext_list_tabs`, `ext_get_active_tab`,
-`ext_get_dom`, `ext_get_element_state`, `ext_get_selection`, `ext_screenshot`,
-`ext_navigate`, `ext_click_element`, `ext_fill_input`, `ext_run_js`,
-`ext_listen_changes` — 34 tools total) while keeping remote HTTPS restricted
-to the 23 read/knowledge tools and keeping shell/file/desktop tools blocked.
+`antigravity-local=antigravity_local,antigravity-https=antigravity`) and using
+the 34-tool loopback template at
+[`deploy/antigravity/mcp4chatgpt-local`](deploy/antigravity/mcp4chatgpt-local).
+This adds the 11 interactive extension tools (`ext_list_tabs`,
+`ext_get_active_tab`, `ext_get_dom`, `ext_get_element_state`,
+`ext_get_selection`, `ext_screenshot`, `ext_navigate`, `ext_click_element`,
+`ext_fill_input`, `ext_run_js`, `ext_listen_changes` — 34 tools total) while
+keeping remote HTTPS (`deploy/antigravity/mcp4chatgpt-https`) restricted to the
+23 read/knowledge tools and keeping shell/file/desktop tools blocked. The HTTP
+server enforces **direct-loopback transport isolation** on `antigravity_local`:
+requests arriving from non-loopback IPs, non-loopback `Host` / `Origin`
+headers, or carrying reverse-proxy/tunnel headers (`Forwarded`,
+`X-Forwarded-*`, `X-Real-IP`, `CF-Connecting-IP`, `CF-RAY`, `True-Client-IP`,
+`Via`) are rejected with HTTP `403` (`loopback_only_profile`).
 
 The `status_dashboard` tool ships a read-only, single-file `ui://` MCP App
 (`ui://mcp4chatgpt/status-dashboard.html`, MIME `text/html;profile=mcp-app`)

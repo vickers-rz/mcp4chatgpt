@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import binascii
 import functools
+import ipaddress
 import json
 import re
 import ssl
@@ -11,6 +12,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from . import __version__
+from . import client_profiles
 from .audit import AuditLogger
 from .config import Config, load_config, normalize_origin
 from .oauth import (
@@ -185,10 +187,62 @@ def _origin_allowed(handler: BaseHTTPRequestHandler, config: Config) -> bool:
     return normalized in _trusted_origins(config.allowed_origins, config.public_base_url)
 
 
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+_PROXY_FORWARDING_HEADERS: frozenset[str] = frozenset({
+    "forwarded",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-forwarded-port",
+    "x-forwarded-server",
+    "x-real-ip",
+    "cf-connecting-ip",
+    "cf-ray",
+    "cf-visitor",
+    "cf-ew-via",
+    "cdn-loop",
+    "true-client-ip",
+    "via",
+})
+
+
+def _is_loopback_ip(raw_ip: str) -> bool:
+    candidate = str(raw_ip or "").strip()
+    if not candidate:
+        return False
+    if "%" in candidate:
+        candidate = candidate.split("%", 1)[0]
+    try:
+        addr = ipaddress.ip_address(candidate)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped.is_loopback
+    return addr.is_loopback
+
+
 def _is_local_request(handler: BaseHTTPRequestHandler) -> bool:
     remote = handler.client_address[0]
     host = _host_without_port(handler.headers.get("Host", ""))
-    return remote in {"127.0.0.1", "::1"} and host in {"127.0.0.1", "localhost", "::1"}
+    return _is_loopback_ip(remote) and host in _LOOPBACK_HOSTS
+
+
+def _is_trusted_direct_loopback(handler: BaseHTTPRequestHandler) -> bool:
+    """Verify the request arrived directly over loopback without proxy/tunnel forwarding."""
+    if not _is_local_request(handler):
+        return False
+    for header_name in handler.headers.keys():
+        if header_name.strip().lower() in _PROXY_FORWARDING_HEADERS:
+            return False
+    raw_origin = handler.headers.get("Origin")
+    if raw_origin is not None and raw_origin.strip():
+        try:
+            normalized = normalize_origin(raw_origin)
+        except ValueError:
+            return False
+        if _host_without_port(urlparse(normalized).netloc) not in _LOOPBACK_HOSTS:
+            return False
+    return True
 
 
 def _forbidden_host(handler: BaseHTTPRequestHandler) -> None:
@@ -387,9 +441,11 @@ class Handler(BaseHTTPRequestHandler):
                 _json_response(self, 403, {"error": "forbidden_origin"}, no_store=True)
                 return
             try:
-                self._client_id()
+                client_id, _, auth_mode = self._client_context()
             except Exception as exc:
                 self._reject_mcp_auth(str(exc))
+                return
+            if not self._allow_principal_transport(client_id, auth_mode):
                 return
             _empty_response(
                 self,
@@ -449,6 +505,37 @@ class Handler(BaseHTTPRequestHandler):
             _json_response(self, 400, {"error": "invalid_request", "error_description": str(exc)})
         except Exception:
             _json_response(self, 500, {"error": "server_error", "error_description": "An internal error occurred."})
+
+    def _allow_principal_transport(self, client_id: str, auth_mode: str) -> bool:
+        config = self.server.config
+        if not client_profiles.is_loopback_only_principal(
+            client_id, getattr(config, "static_client_profiles", ()),
+        ):
+            return True
+        if _is_trusted_direct_loopback(self):
+            return True
+        profile = client_profiles.profile_for_principal(
+            client_id, getattr(config, "static_client_profiles", ()),
+        )
+        self.server.registry.audit.log(
+            "mcp_transport_rejected",
+            client_id=client_id,
+            auth_mode=auth_mode,
+            profile=profile,
+            remote=self.client_address[0],
+            host=_host_without_port(self.headers.get("Host", "")),
+            error_code="loopback_only_profile",
+        )
+        _json_response(
+            self,
+            403,
+            {
+                "error": "loopback_only_profile",
+                "error_description": f"Profile '{profile}' is restricted to direct loopback connections.",
+            },
+            no_store=True,
+        )
+        return False
 
     def _reject_mcp_auth(self, message: str) -> None:
         if urlparse(self.path).path == _STATIC_MCP_PATH:
@@ -593,6 +680,8 @@ class Handler(BaseHTTPRequestHandler):
             client_id, descriptor_auth_required, auth_mode = self._client_context()
         except Exception as exc:
             self._reject_mcp_auth(str(exc))
+            return
+        if not self._allow_principal_transport(client_id, auth_mode):
             return
         media_type = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
         if media_type != "application/json":

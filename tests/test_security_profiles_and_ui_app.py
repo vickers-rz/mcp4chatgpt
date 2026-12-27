@@ -620,3 +620,188 @@ def test_antigravity_local_profile_allows_interactive_ext_but_blocks_host_exec(t
         server.server_close()
         thread.join(5)
 
+
+def test_antigravity_local_enforces_direct_loopback_and_rejects_proxy_or_remote(tmp_path, monkeypatch):
+    from unittest import mock
+    from mcp4chatgpt import desktop_stdio
+    from mcp4chatgpt.oauth import issue_token, register_client, create_auth_redirect
+    from urllib.parse import parse_qs, urlparse
+
+    agy_remote_token = "r" * 40
+    agy_local_token = "l" * 40
+    gemini_full_token = "g" * 40
+    config = replace(
+        make_config(tmp_path),
+        public_base_url="https://mcp.example.test",
+        allowed_hosts=["127.0.0.1", "localhost", "::1", "mcp.example.test"],
+        static_mcp_clients=(
+            ("agy-remote", agy_remote_token),
+            ("agy-local", agy_local_token),
+            ("gemini-full", gemini_full_token),
+        ),
+        static_client_profiles=(
+            ("agy-remote", "antigravity"),
+            ("agy-local", "antigravity_local"),
+            ("gemini-full", "full"),
+        ),
+        tool_exposure="compact",
+    )
+    reg = register_client(
+        config,
+        {
+            "client_name": "ChatGPT Test",
+            "redirect_uris": ["https://chatgpt.example/callback"],
+            "token_endpoint_auth_method": "none",
+        },
+    )
+    verifier = "v" * 64
+    import base64 as _b64
+    challenge = _b64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    redirect_url = create_auth_redirect(
+        config,
+        {
+            "client_id": reg["client_id"],
+            "redirect_uri": "https://chatgpt.example/callback",
+            "response_type": "code",
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "state": "s1",
+        },
+        config.auth_secret,
+    )
+    code = parse_qs(urlparse(redirect_url).query)["code"][0]
+    oauth_token = issue_token(
+        config,
+        {
+            "grant_type": "authorization_code",
+            "client_id": reg["client_id"],
+            "redirect_uri": "https://chatgpt.example/callback",
+            "code": code,
+            "code_verifier": verifier,
+        },
+    )["access_token"]
+
+    server = create_server(config)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    mcp_url = f"http://{host}:{port}/mcp"
+    gemini_url = f"http://{host}:{port}/gemini/mcp?mcp_token={agy_local_token}"
+    gemini_full_url = f"http://{host}:{port}/gemini/mcp?mcp_token={gemini_full_token}"
+    ping_req = {"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {}}
+    try:
+        # 1. Direct loopback without proxy headers succeeds for antigravity_local.
+        status, _, body = _mcp_post(mcp_url, ping_req, token=agy_local_token)
+        assert status == 200
+        assert body["result"] == {}
+
+        # 2. Every proxy/tunnel forwarding header, public Host, or non-loopback Origin is rejected with 403.
+        rejected_header_sets = [
+            {"X-Forwarded-For": "203.0.113.10"},
+            {"X-Forwarded-Proto": "https"},
+            {"X-Forwarded-Host": "mcp.example.test"},
+            {"Forwarded": "for=203.0.113.10;proto=https"},
+            {"X-Real-IP": "203.0.113.10"},
+            {"CF-Connecting-IP": "203.0.113.10"},
+            {"CF-RAY": "89abcdef-SJC"},
+            {"True-Client-IP": "203.0.113.10"},
+            {"Via": "1.1 proxy"},
+            {"Host": "mcp.example.test"},
+            {"Origin": "https://mcp.example.test"},
+        ]
+        for extra in rejected_header_sets:
+            st, hdrs, err_body = _mcp_post(
+                mcp_url, ping_req, token=agy_local_token, extra_headers=extra
+            )
+            assert st == 403, f"expected 403 for {extra}, got {st}"
+            assert err_body["error"] == "loopback_only_profile"
+            assert hdrs["cache-control"] == "no-store"
+            assert "www-authenticate" not in hdrs
+
+        # GET /mcp and POST /gemini/mcp with proxy headers are also rejected with 403.
+        get_st, _, get_raw = _http_request(
+            mcp_url,
+            method="GET",
+            headers={
+                "Authorization": f"Bearer {agy_local_token}",
+                "X-Forwarded-For": "203.0.113.10",
+            },
+        )
+        assert get_st == 403
+        assert json.loads(get_raw.decode())["error"] == "loopback_only_profile"
+
+        gem_st, _, gem_err = _mcp_post(
+            gemini_url,
+            ping_req,
+            extra_headers={"CF-Connecting-IP": "203.0.113.10"},
+        )
+        assert gem_st == 403
+        assert gem_err["error"] == "loopback_only_profile"
+
+        # 3. Non-loopback peer IP (e.g. LAN client hitting 0.0.0.0:8766 with Host: 127.0.0.1) is rejected with 403.
+        with mock.patch("mcp4chatgpt.server._is_loopback_ip", return_value=False):
+            lan_st, _, lan_err = _mcp_post(mcp_url, ping_req, token=agy_local_token)
+            assert lan_st == 403
+            assert lan_err["error"] == "loopback_only_profile"
+
+        # 4. Remote HTTPS antigravity (23 tools), ChatGPT OAuth, and Gemini full continue to work via proxy/tunnel!
+        proxy_headers = {
+            "Host": "mcp.example.test",
+            "X-Forwarded-For": "203.0.113.10",
+            "X-Forwarded-Proto": "https",
+            "CF-Connecting-IP": "203.0.113.10",
+        }
+        r_st, _, r_list = _mcp_post(
+            mcp_url,
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            token=agy_remote_token,
+            extra_headers=proxy_headers,
+        )
+        assert r_st == 200
+        assert {t["name"] for t in r_list["result"]["tools"]} == client_profiles.ANTIGRAVITY_TOOLS
+
+        o_st, _, o_ping = _mcp_post(
+            mcp_url,
+            ping_req,
+            token=oauth_token,
+            extra_headers=proxy_headers,
+        )
+        assert o_st == 200
+        assert o_ping["result"] == {}
+
+        gf_st, _, gf_ping = _mcp_post(
+            gemini_full_url,
+            ping_req,
+            extra_headers=proxy_headers,
+        )
+        assert gf_st == 200
+        assert gf_ping["result"] == {}
+
+        # Audit records rejections without leaking the raw token.
+        audit_text = config.audit_log.read_text(encoding="utf-8")
+        assert agy_local_token not in audit_text
+        assert '"mcp_transport_rejected"' in audit_text
+        assert '"loopback_only_profile"' in audit_text
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(5)
+
+    # 5. Verify template tool allowlists stay in lockstep with server profiles (34 / 23 / 14).
+    repo_root = Path(__file__).resolve().parents[1]
+    local_tpl = json.loads(
+        (repo_root / "deploy" / "antigravity" / "mcp4chatgpt-local" / "mcp_config.json").read_text(encoding="utf-8")
+    )
+    https_tpl = json.loads(
+        (repo_root / "deploy" / "antigravity" / "mcp4chatgpt-https" / "mcp_config.json").read_text(encoding="utf-8")
+    )
+    desktop_tpl = json.loads(
+        (repo_root / "deploy" / "antigravity" / "mcp4chatgpt-desktop" / "mcp_config.json").read_text(encoding="utf-8")
+    )
+    assert set(local_tpl["mcpServers"]["gateway"]["enabledTools"]) == client_profiles.ANTIGRAVITY_LOCAL_TOOLS
+    assert len(local_tpl["mcpServers"]["gateway"]["enabledTools"]) == 34
+    assert set(https_tpl["mcpServers"]["gateway"]["enabledTools"]) == client_profiles.ANTIGRAVITY_TOOLS
+    assert len(https_tpl["mcpServers"]["gateway"]["enabledTools"]) == 23
+    assert set(desktop_tpl["mcpServers"]["desktop"]["enabledTools"]) == desktop_stdio.ALLOWED_TOOLS
+    assert len(desktop_tpl["mcpServers"]["desktop"]["enabledTools"]) == 14
+

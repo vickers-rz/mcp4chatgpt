@@ -1,0 +1,12 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "mcp4chatgpt",
+  "displayName": "MCP4ChatGPT",
+  "version": "0.3.0",
+  "description": "Connects Antigravity to an authenticated local MCP4ChatGPT service over direct loopback, including interactive Chrome extension tools.",
+  "suggestedPrompts": [
+    "Call MCP4ChatGPT server_info and report the service name and version.",
+    "Check ext_connection_status and list open tabs in my logged-in Chrome browser.",
+    "Open the MCP4ChatGPT status_dashboard to inspect downstream health, jobs, and coding tasks."
+  ]
+}
