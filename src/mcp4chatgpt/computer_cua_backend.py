@@ -29,6 +29,7 @@ IO_TIMEOUT = 35.0
 MAX_LINE = 16 * 1024 * 1024
 SNAPSHOT_TTL = 45.0
 MAX_SNAPSHOTS = 64
+TRANSPORT_COOLDOWN_SEC = 120.0
 
 _lock = threading.RLock()
 _process: subprocess.Popen[bytes] | None = None
@@ -39,6 +40,7 @@ _snapshots: dict[str, dict[str, Any]] = {}
 _active_deadline: float | None = None
 _in_flight = 0
 _last_activity_at = 0.0
+_transport_unavailable_until = 0.0
 
 
 def _remaining_timeout(requested: float) -> float:
@@ -307,12 +309,111 @@ def _wait_response(
             })
 
 
+def _record_transport_unavailable() -> None:
+    global _transport_unavailable_until
+    if TRANSPORT_COOLDOWN_SEC > 0:
+        _transport_unavailable_until = time.monotonic() + TRANSPORT_COOLDOWN_SEC
+
+
+def _stop_process() -> None:
+    global _process, _session_id, _read_buffer, _last_activity_at
+    with _lock:
+        process = _process
+        _process = None
+        _session_id = ""
+        _last_activity_at = 0.0
+        _read_buffer.clear()
+        _snapshots.clear()
+        if process is None:
+            return
+        try:
+            os.killpg(process.pid, 15)
+            process.wait(timeout=2)
+        except Exception:
+            try:
+                os.killpg(process.pid, 9)
+                process.wait(timeout=1)
+            except Exception:
+                try:
+                    process.terminate()
+                    process.wait(timeout=1)
+                except Exception:
+                    try:
+                        process.kill()
+                    except Exception:
+                        pass
+
+
+def _probe_sky_runtime() -> None:
+    """Prove Sky Computer Use native pipe is alive before minting CUA tokens."""
+    probe_id = _next_id()
+    probe_code = (
+        "const __mcp4_result=await (async()=>{"
+        "await cua.listApps({emit:false});return {ok:true};"
+        "})();"
+        "nodeRepl.write(" + _json(_RESULT_MARKER) + "+JSON.stringify(__mcp4_result));"
+    )
+    _send({
+        "jsonrpc": "2.0",
+        "id": probe_id,
+        "method": "tools/call",
+        "params": {
+            "name": "js",
+            "arguments": {
+                "code": probe_code,
+                "title": "MCP4ChatGPT Computer Use",
+                "timeout_ms": 15000,
+            },
+            "_meta": {
+                "x-codex-turn-metadata": {
+                    "session_id": _session_id,
+                    "turn_id": "mcp4chatgpt-" + uuid.uuid4().hex,
+                    "model": "gpt-5.6-sol",
+                }
+            },
+        },
+    })
+    response = _wait_response(
+        probe_id,
+        operation="list_apps",
+        args={"allowed_apps": ["*"]},
+        timeout=15,
+        effectful=False,
+    )
+    if "error" in response or not isinstance(response.get("result"), dict):
+        _stop_process()
+        raise CUABackendError("cua_initialize_failed", fallback_allowed=True)
+    result = response["result"]
+    if result.get("isError") is True:
+        mapped = _map_tool_error(result, effectful=False)
+        _stop_process()
+        if mapped.code == "cua_transport_unavailable":
+            _record_transport_unavailable()
+        raise mapped
+    try:
+        payload = _extract_marked_result(result)
+    except CUABackendError as exc:
+        _stop_process()
+        raise CUABackendError("cua_initialize_failed", fallback_allowed=True) from exc
+    if not isinstance(payload, dict) or payload.get("ok") is not True:
+        _stop_process()
+        raise CUABackendError("cua_initialize_failed", fallback_allowed=True)
+
+
 def _ensure_started() -> None:
-    global _process, _session_id, _read_buffer
+    global _process, _session_id, _read_buffer, _transport_unavailable_until
     if platform.system() != "Darwin":
         raise CUABackendError("cua_unsupported_platform", fallback_allowed=True)
     if _process is not None and _process.poll() is None:
         return
+    if _transport_unavailable_until > 0:
+        if time.monotonic() < _transport_unavailable_until:
+            raise CUABackendError(
+                "cua_transport_unavailable",
+                "not_started",
+                fallback_allowed=True,
+            )
+        _transport_unavailable_until = 0.0
 
     command, env, cwd = _effective_transport()
     try:
@@ -353,10 +454,15 @@ def _ensure_started() -> None:
         effectful=False,
     )
     if "error" in response or not isinstance(response.get("result"), dict):
-        stop()
+        _stop_process()
         raise CUABackendError("cua_initialize_failed", fallback_allowed=True)
     _send({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
     _session_id = "mcp4chatgpt-" + uuid.uuid4().hex
+    try:
+        _probe_sky_runtime()
+    except Exception:
+        _stop_process()
+        raise
 
 
 def is_running() -> bool:
@@ -364,32 +470,10 @@ def is_running() -> bool:
 
 
 def stop() -> None:
-    global _process, _session_id, _read_buffer, _last_activity_at
+    global _transport_unavailable_until
     with _lock:
-        process = _process
-        _process = None
-        _session_id = ""
-        _last_activity_at = 0.0
-        _read_buffer.clear()
-        _snapshots.clear()
-        if process is None:
-            return
-        try:
-            os.killpg(process.pid, 15)
-            process.wait(timeout=2)
-        except Exception:
-            try:
-                os.killpg(process.pid, 9)
-                process.wait(timeout=1)
-            except Exception:
-                try:
-                    process.terminate()
-                    process.wait(timeout=1)
-                except Exception:
-                    try:
-                        process.kill()
-                    except Exception:
-                        pass
+        _transport_unavailable_until = 0.0
+        _stop_process()
 
 
 def has_fresh_snapshots() -> bool:
@@ -1163,7 +1247,10 @@ def call(operation: str, args: dict[str, Any], *, effectful: bool = False) -> di
         try:
             return _call_locked(operation, args, effectful=effectful)
         except CUABackendError as exc:
-            if exc.code in {"cua_timeout", "cua_disconnected", "cua_not_running", "cua_protocol_error"}:
+            if exc.code == "cua_transport_unavailable":
+                _record_transport_unavailable()
+                _stop_process()
+            elif exc.code in {"cua_timeout", "cua_disconnected", "cua_not_running", "cua_protocol_error"}:
                 stop()
             raise
     finally:

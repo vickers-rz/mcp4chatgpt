@@ -568,6 +568,43 @@ func waitForFrontmost(_ pid: pid_t, attempts: Int = 30, intervalMicros: useconds
     return NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
 }
 
+func onScreenWindowCount(_ app: AXUIElement, pid: pid_t) -> Int {
+    let serverRecords = windowServerRecords(pid: pid)
+    let windows = allWindows(app, pid: pid)
+    guard !windows.isEmpty else { return 0 }
+    var count = 0
+    for window in windows {
+        if (value(window, kAXMinimizedAttribute as CFString) as? NSNumber)?.boolValue == true {
+            continue
+        }
+        if let record = windowServerRecord(for: window, records: serverRecords) {
+            if record.isOnScreen { count += 1 }
+        } else if serverRecords.contains(where: { $0.isOnScreen }) {
+            // Recovered via hitTestWindow from an on-screen WindowServer record.
+            count += 1
+        }
+    }
+    return count
+}
+
+func waitForActiveWindow(
+    _ app: AXUIElement,
+    pid: pid_t,
+    attempts: Int = 36,
+    intervalMicros: useconds_t = 25_000
+) -> (activated: Bool, onScreenWindows: Int) {
+    for _ in 0..<attempts {
+        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+        let count = onScreenWindowCount(app, pid: pid)
+        if front && count > 0 {
+            return (true, count)
+        }
+        usleep(intervalMicros)
+    }
+    let front = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+    return (front, onScreenWindowCount(app, pid: pid))
+}
+
 func launchApp(_ args: [String: Any]) throws -> [String: Any] {
     let allowlist = try allowed(args)
     guard let id = args["app_id"] as? String,
@@ -578,12 +615,23 @@ func launchApp(_ args: [String: Any]) throws -> [String: Any] {
     if let existing = NSRunningApplication.runningApplications(withBundleIdentifier: id)
         .first(where: { !$0.isTerminated }) {
         var activated = false
+        var onScreenWindows = 0
         if shouldActivate {
             snapshots.removeAll()
             displaySnapshots.removeAll()
+            let axApp = AXUIElementCreateApplication(existing.processIdentifier)
             _ = existing.activate(options: [])
-            activated = waitForFrontmost(existing.processIdentifier, attempts: 12, intervalMicros: 25_000)
-            if !activated, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
+            var status = waitForActiveWindow(
+                axApp,
+                pid: existing.processIdentifier,
+                attempts: 12,
+                intervalMicros: 25_000
+            )
+            // Finder owns a Desktop AXScrollArea on every Space, so existing.activate()
+            // can make Finder frontmost without switching Spaces or opening a folder window.
+            // Reopen via LaunchServices whenever no on-screen AXWindow is present yet.
+            if (!status.activated || status.onScreenWindows == 0),
+               let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
                 let semaphore = DispatchSemaphore(value: 0)
                 let configuration = NSWorkspace.OpenConfiguration()
                 configuration.activates = true
@@ -591,8 +639,15 @@ func launchApp(_ args: [String: Any]) throws -> [String: Any] {
                     semaphore.signal()
                 }
                 _ = semaphore.wait(timeout: .now() + 5)
-                activated = waitForFrontmost(existing.processIdentifier, attempts: 32, intervalMicros: 25_000)
+                status = waitForActiveWindow(
+                    axApp,
+                    pid: existing.processIdentifier,
+                    attempts: 36,
+                    intervalMicros: 25_000
+                )
             }
+            activated = status.activated
+            onScreenWindows = status.onScreenWindows
         }
         var result: [String: Any] = [
             "success": true,
@@ -604,6 +659,7 @@ func launchApp(_ args: [String: Any]) throws -> [String: Any] {
         ]
         if shouldActivate {
             result["activated"] = activated
+            result["on_screen_window_count"] = onScreenWindows
         }
         return result
     }
@@ -638,7 +694,15 @@ func launchApp(_ args: [String: Any]) throws -> [String: Any] {
         "observe_again": true,
     ]
     if shouldActivate {
-        result["activated"] = waitForFrontmost(running.processIdentifier, attempts: 32, intervalMicros: 25_000)
+        let axApp = AXUIElementCreateApplication(running.processIdentifier)
+        let status = waitForActiveWindow(
+            axApp,
+            pid: running.processIdentifier,
+            attempts: 36,
+            intervalMicros: 25_000
+        )
+        result["activated"] = status.activated
+        result["on_screen_window_count"] = status.onScreenWindows
     }
     return result
 }
@@ -791,7 +855,7 @@ func activateWindow(_ args: [String: Any]) throws -> [String: Any] {
     guard raised == .success else { throw HelperFailure("raise_failed_\(raised.rawValue)", effect: "outcome_unknown") }
 
     var verified = false
-    for _ in 0..<20 {
+    for _ in 0..<36 {
         if NSWorkspace.shared.frontmostApplication?.processIdentifier == running.processIdentifier,
            let focused = value(app, kAXFocusedWindowAttribute as CFString) as! AXUIElement?,
            axSame(focused, window) {

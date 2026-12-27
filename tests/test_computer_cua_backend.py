@@ -584,3 +584,66 @@ def test_launch_app_activate_bypasses_cua_and_forwards_flag(tmp_path: Path) -> N
     cua_call.assert_not_called()
     assert native_call.call_args.args[0] == "launch_app"
     assert native_call.call_args.args[1]["activate"] is True
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS CUA runtime")
+def test_ensure_started_proves_sky_pipe_reaps_process_and_sets_cooldown() -> None:
+    fake_script = (
+        "import json, sys\n"
+        "for raw in sys.stdin:\n"
+        "    msg = json.loads(raw)\n"
+        "    method = msg.get('method')\n"
+        "    if method == 'initialize':\n"
+        "        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':{'capabilities':{}}}) + '\\n')\n"
+        "        sys.stdout.flush()\n"
+        "    elif method == 'tools/call':\n"
+        "        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':{\n"
+        "            'isError': True,\n"
+        "            'content': [{'type':'text','text':'Sky Computer Use native pipe startup failed'}]\n"
+        "        }}) + '\\n')\n"
+        "        sys.stdout.flush()\n"
+    )
+    computer_cua_backend.stop()
+    try:
+        with (
+            patch.object(
+                computer_cua_backend,
+                "_effective_transport",
+                return_value=([sys.executable, "-u", "-c", fake_script], os.environ.copy(), "/tmp"),
+            ) as transport_mock,
+            patch.object(computer_cua_backend, "_native_call") as native_window_mock,
+        ):
+            with pytest.raises(
+                computer_cua_backend.CUABackendError,
+                match="cua_transport_unavailable",
+            ) as first_err:
+                computer_cua_backend.call(
+                    "get_state",
+                    {"app_id": "com.apple.Finder", "window_id": None, "allowed_apps": ["*"]},
+                )
+            assert first_err.value.fallback_allowed is True
+            assert first_err.value.effect == "not_started"
+            assert computer_cua_backend._process is None
+            assert computer_cua_backend._transport_unavailable_until > time.monotonic()
+            # Multi-window inventory / cua-window token minting must never run when Sky pipe fails.
+            native_window_mock.assert_not_called()
+            assert transport_mock.call_count == 1
+
+            # Second call within cooldown skips spawning node_repl completely.
+            with pytest.raises(
+                computer_cua_backend.CUABackendError,
+                match="cua_transport_unavailable",
+            ) as second_err:
+                computer_cua_backend.call(
+                    "list_apps",
+                    {"allowed_apps": ["*"], "limit": 10},
+                )
+            assert second_err.value.fallback_allowed is True
+            assert transport_mock.call_count == 1
+
+        # Explicit stop() clears cooldown for clean test / session resets.
+        computer_cua_backend.stop()
+        assert computer_cua_backend._transport_unavailable_until == 0.0
+    finally:
+        computer_cua_backend.stop()
+
