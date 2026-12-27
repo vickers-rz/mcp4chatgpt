@@ -42,8 +42,8 @@ from .capability_catalog import (
     rank_entries,
 )
 from .config import Config
-from . import chrome_ops, computer_ops, ext_ops, file_resources, knowledge_ops, local_ops, pdf_ops, terminal_ops, web_ops
-from . import browser_search, skill_resources, web_archive, web_read_status
+from . import chrome_ops, client_profiles, computer_ops, dashboard_ops, ext_ops, file_resources, knowledge_ops, local_ops, pdf_ops, terminal_ops, web_ops
+from . import browser_search, skill_resources, ui_resources, web_archive, web_read_status
 from .mcp_types import RawMCPToolResult
 from .downstream.manager import DownstreamMCPManager
 from .operations import tool_api as operation_tool_api
@@ -119,12 +119,13 @@ class Tool:
     handler: ToolHandler
     annotations_override: dict[str, Any] | None = None
     output_schema: dict[str, Any] | None = None
+    meta_override: dict[str, Any] | None = None
     backend_id: str | None = None
     backend_instance_id: str | None = None
     original_name: str | None = None
     needs_client_id: bool = False
 
-    def definition(self, *, auth_required: bool = True) -> dict[str, Any]:
+    def definition(self, *, auth_required: bool = True, ui_apps_enabled: bool = True) -> dict[str, Any]:
         security_schemes = [{"type": "oauth2", "scopes": ["local", "web", "knowledge"]}]
         annotations = (
             self.annotations_override
@@ -132,6 +133,12 @@ class Tool:
             else _annotations_for_tool(self.name)
         )
         title = self.name.replace("_", " ").title()
+        meta: dict[str, Any] = {
+            "openai/toolInvocation/invoking": f"Running {title}",
+            "openai/toolInvocation/invoked": f"Finished {title}",
+        }
+        if self.meta_override and ui_apps_enabled:
+            meta.update(deepcopy(self.meta_override))
         definition = {
             "name": self.name,
             "title": title,
@@ -139,10 +146,7 @@ class Tool:
             "inputSchema": self.input_schema,
             # ChatGPT still reads some descriptor data from _meta for
             # compatibility; keep this mirrored with the public field.
-            "_meta": {
-                "openai/toolInvocation/invoking": f"Running {title}",
-                "openai/toolInvocation/invoked": f"Finished {title}",
-            },
+            "_meta": meta,
             "annotations": annotations,
         }
         if self.output_schema is not None:
@@ -423,7 +427,7 @@ def _web_search_auto_compat(config: Config, args: dict[str, Any]) -> dict[str, A
     )
 
 
-def build_tools(*, computer_mode: str = "off") -> list[Tool]:
+def build_tools(*, computer_mode: str = "off", ui_apps_enabled: bool = True) -> list[Tool]:
     # The tool list is intentionally centralized. The HTTP layer only knows
     # about JSON-RPC; capability grouping and schemas live here.
     tools = [
@@ -1224,6 +1228,29 @@ def build_tools(*, computer_mode: str = "off") -> list[Tool]:
             ),
         ),
     ]
+    if ui_apps_enabled:
+        tools.append(
+            Tool(
+                "status_dashboard",
+                "Open or fetch the read-only, principal-scoped status dashboard covering core service health, Chrome extension bridge, downstream integrations, durable local jobs, and coding tasks. All arguments are optional.",
+                _schema({
+                    "cwd": {"type": "string", "minLength": 1},
+                    "task_id": {"type": "string", "minLength": 1, "maxLength": 64},
+                    "job_id": {"type": "string", "minLength": 1, "maxLength": 128},
+                    "job_limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 15},
+                    "task_limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 15},
+                }),
+                lambda c, a, cid: dashboard_ops.collect_dashboard(c, a, cid),
+                annotations_override={
+                    "readOnlyHint": True,
+                    "destructiveHint": False,
+                    "idempotentHint": True,
+                    "openWorldHint": False,
+                },
+                meta_override=ui_resources.STATUS_DASHBOARD_TOOL_META,
+                needs_client_id=True,
+            )
+        )
     if computer_mode == "interact":
         return tools
     if computer_mode == "observe":
@@ -1305,7 +1332,11 @@ class ToolRegistry:
         self._downstream_manager = downstream_manager
         self.server_instance_id = uuid.uuid4().hex
         self._catalog_lock = threading.RLock()
-        listed_tools = build_tools(computer_mode=getattr(config, "computer_mode", "off"))
+        self.ui_apps_enabled = bool(getattr(config, "ui_apps_enabled", True))
+        listed_tools = build_tools(
+            computer_mode=getattr(config, "computer_mode", "off"),
+            ui_apps_enabled=self.ui_apps_enabled,
+        )
         if _ext_async_jobs_enabled():
             listed_tools = [*listed_tools, *_build_ext_job_tools()]
         self.tools = {tool.name: tool for tool in listed_tools}
@@ -1444,10 +1475,36 @@ class ToolRegistry:
     def _select_listed_names(self) -> tuple[str, ...]:
         """Apply presentation policy without changing capability reachability."""
         if self.tool_exposure == "compact":
-            direct = ("server_info", "search_web", "read_webpage")
+            direct = (
+                ("server_info", "search_web", "read_webpage", "status_dashboard")
+                if self.ui_apps_enabled
+                else ("server_info", "search_web", "read_webpage")
+            )
             visible = tuple(name for name in direct if name in self._catalog_name_set)
             return visible + self._listed_capability_tool_names
         return self._catalog_names + self._listed_capability_tool_names
+
+    def allowed_tools_for_client(self, client_id: str) -> frozenset[str] | None:
+        profiles = getattr(self.config, "static_client_profiles", ())
+        return client_profiles.allowed_tools_for_principal(client_id, profiles)
+
+    def context_for_client(self, client_id: str, base_context: CallContext | None = None) -> CallContext:
+        ctx = base_context or CallContext()
+        profile_allowed = self.allowed_tools_for_client(client_id)
+        if profile_allowed is None:
+            return ctx
+        if ctx.allowed_tools is not None:
+            effective = ctx.allowed_tools & profile_allowed
+        else:
+            effective = profile_allowed
+        return CallContext(
+            run_id=ctx.run_id,
+            entrypoint=ctx.entrypoint,
+            allowed_tools=effective,
+            expected_catalog_version=ctx.expected_catalog_version,
+            deadline=ctx.deadline,
+            capability_bindings=ctx.capability_bindings,
+        )
 
     def _definition_hash(self, names: tuple[str, ...], *, auth_required: bool, exposure: str = "") -> str:
         definitions = [self.tools[name].definition(auth_required=auth_required) for name in sorted(names)]
@@ -1778,17 +1835,40 @@ class ToolRegistry:
             return result
         return _handler
 
-    def list_tools_snapshot(self, *, auth_required: bool) -> tuple[dict[str, Any], dict[str, Any]]:
-        if self.tool_exposure == "full" and isinstance(self._downstream_manager, DownstreamMCPManager):
+    def list_tools_snapshot(self, *, auth_required: bool, client_id: str = "") -> tuple[dict[str, Any], dict[str, Any]]:
+        profile_allowed = self.allowed_tools_for_client(client_id)
+        if profile_allowed is None and self.tool_exposure == "full" and isinstance(self._downstream_manager, DownstreamMCPManager):
             self._downstream_manager.activate_all_lazy()
         self.refresh_catalog()
         with self._catalog_lock:
-            result = {"tools": [self.tools[name].definition(auth_required=auth_required)
-                                for name in self._all_listed_names]}
-            return result, {"tool_count": len(result["tools"]), "toolset_hash": self.toolset_hash}
+            if profile_allowed is not None:
+                profile_name = client_profiles.profile_for_principal(
+                    client_id, getattr(self.config, "static_client_profiles", ()),
+                )
+                selected_names = tuple(
+                    name for name in self._catalog_names if name in profile_allowed
+                ) + tuple(
+                    name for name in self._listed_capability_tool_names if name in profile_allowed
+                )
+                toolset_hash = self._definition_hash(
+                    selected_names, auth_required=False, exposure=f"profile:{profile_name}",
+                )
+            else:
+                selected_names = self._all_listed_names
+                toolset_hash = self.toolset_hash
+            result = {
+                "tools": [
+                    self.tools[name].definition(
+                        auth_required=auth_required,
+                        ui_apps_enabled=self.ui_apps_enabled,
+                    )
+                    for name in selected_names
+                ]
+            }
+            return result, {"tool_count": len(result["tools"]), "toolset_hash": toolset_hash}
 
-    def list_tools(self, *, auth_required: bool) -> dict[str, Any]:
-        return self.list_tools_snapshot(auth_required=auth_required)[0]
+    def list_tools(self, *, auth_required: bool, client_id: str = "") -> dict[str, Any]:
+        return self.list_tools_snapshot(auth_required=auth_required, client_id=client_id)[0]
 
     def list_tool_resources(self) -> dict[str, Any]:
         self.refresh_catalog()
@@ -1797,7 +1877,9 @@ class ToolRegistry:
                 {
                     "uri": f"mcp4chatgpt://tools/{name}",
                     "name": f"MCP4ChatGPT.{name}",
-                    "title": self.tools[name].definition(auth_required=False)["title"],
+                    "title": self.tools[name].definition(
+                        auth_required=False, ui_apps_enabled=self.ui_apps_enabled
+                    )["title"],
                     "description": self.tools[name].description,
                     "mimeType": "application/json",
                 }
@@ -1807,6 +1889,7 @@ class ToolRegistry:
             "resources": (
                 tool_resources
                 + skill_resources.list_resources()
+                + ui_resources.list_resources(enabled=self.ui_apps_enabled)
                 + file_resources.list_resources()
             )
         }
@@ -1820,6 +1903,8 @@ class ToolRegistry:
     def read_tool_resource(self, uri: str, *, auth_required: bool) -> dict[str, Any]:
         if skill_resources.is_skill_resource_uri(uri):
             return skill_resources.read_resource(uri)
+        if ui_resources.is_ui_resource_uri(uri):
+            return ui_resources.read_resource(uri, enabled=self.ui_apps_enabled)
         if file_resources.is_file_resource_uri(uri):
             return file_resources.read_resource(self.config, uri)
         self.refresh_catalog()
@@ -1833,7 +1918,10 @@ class ToolRegistry:
         with self._catalog_lock:
             if name not in self._catalog_name_set:
                 raise ValueError(f"Unknown tool resource: {uri}")
-            definition = self.tools[name].definition(auth_required=auth_required)
+            definition = self.tools[name].definition(
+                auth_required=auth_required,
+                ui_apps_enabled=self.ui_apps_enabled,
+            )
         return {
             "contents": [
                 {
@@ -1888,7 +1976,7 @@ class ToolRegistry:
         self, name: str, arguments: dict[str, Any], client_id: str = "",
         *, context: CallContext | None = None,
     ) -> dict[str, Any]:
-        context = context or CallContext()
+        context = self.context_for_client(client_id, context)
         target_name = name
         channel = "unresolved"
         invoked_via = "capability_call" if name == "capability_call" else None
@@ -1964,8 +2052,25 @@ class ToolRegistry:
             # Each subsystem returns native structured data; _ok wraps it in
             # MCP text content while preserving structuredContent for clients
             # that can use it.
-            result = (tool.handler(self.config, arguments or {}, client_id)
-                      if tool.needs_client_id else tool.handler(self.config, arguments or {}))
+            if name == "status_dashboard":
+                with self._catalog_lock:
+                    tool_catalog = {
+                        "exposure": self.tool_exposure,
+                        "capability_count": len(self._catalog_names),
+                        "listed_count": len(self._all_listed_names),
+                        "catalog_version": self.catalog_version,
+                    }
+                result = dashboard_ops.collect_dashboard(
+                    self.config,
+                    arguments or {},
+                    client_id,
+                    downstream_manager=self._downstream_manager,
+                    server_instance_id=self.server_instance_id,
+                    tool_catalog=tool_catalog,
+                )
+            else:
+                result = (tool.handler(self.config, arguments or {}, client_id)
+                          if tool.needs_client_id else tool.handler(self.config, arguments or {}))
             audit_fields = self._web_audit_fields(name, arguments, result)
             audit_ok = not (isinstance(result, RawMCPToolResult) and result.value.get("isError") is True)
             if name.startswith("computer_"):

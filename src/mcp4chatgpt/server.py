@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import __version__
 from .audit import AuditLogger
-from .config import Config, load_config
+from .config import Config, load_config, normalize_origin
 from .oauth import (
     create_auth_redirect,
     issuer,
@@ -27,10 +27,28 @@ from . import ext_bridge
 from . import web_ops
 
 
-def _json_response(handler: BaseHTTPRequestHandler, status: int, payload: Any) -> None:
+def _send_security_headers(
+    handler: BaseHTTPRequestHandler,
+    *,
+    no_store: bool = False,
+) -> None:
+    handler.send_header("X-Content-Type-Options", "nosniff")
+    handler.send_header("X-Frame-Options", "DENY")
+    if no_store:
+        handler.send_header("Cache-Control", "no-store")
+
+
+def _json_response(
+    handler: BaseHTTPRequestHandler,
+    status: int,
+    payload: Any,
+    *,
+    no_store: bool = False,
+) -> None:
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     handler.send_response(status)
     handler.send_header("Content-Type", "application/json; charset=utf-8")
+    _send_security_headers(handler, no_store=no_store)
     handler.send_header("Content-Length", str(len(body)))
     handler.end_headers()
     handler.wfile.write(body)
@@ -38,6 +56,7 @@ def _json_response(handler: BaseHTTPRequestHandler, status: int, payload: Any) -
 
 def _empty_response(handler: BaseHTTPRequestHandler, status: int, extra_headers: dict[str, str] | None = None) -> None:
     handler.send_response(status)
+    _send_security_headers(handler)
     for key, value in (extra_headers or {}).items():
         handler.send_header(key, value)
     handler.send_header("Content-Length", "0")
@@ -53,6 +72,7 @@ def _mcp_json_response(
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     handler.send_response(status)
     handler.send_header("Content-Type", "application/json; charset=utf-8")
+    _send_security_headers(handler, no_store=True)
     if protocol_version:
         handler.send_header("MCP-Protocol-Version", protocol_version)
     handler.send_header("Content-Length", str(len(body)))
@@ -63,6 +83,12 @@ def _mcp_json_response(
 def _html_response(handler: BaseHTTPRequestHandler, status: int, body: bytes) -> None:
     handler.send_response(status)
     handler.send_header("Content-Type", "text/html; charset=utf-8")
+    _send_security_headers(handler, no_store=True)
+    handler.send_header("Referrer-Policy", "no-referrer")
+    handler.send_header(
+        "Content-Security-Policy",
+        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+    )
     handler.send_header("Content-Length", str(len(body)))
     handler.end_headers()
     handler.wfile.write(body)
@@ -79,6 +105,7 @@ def _auth_required(handler: BaseHTTPRequestHandler, config: Config, message: str
     body = json.dumps({"error": message}, ensure_ascii=False).encode("utf-8")
     handler.send_response(401)
     handler.send_header("Content-Type", "application/json; charset=utf-8")
+    _send_security_headers(handler, no_store=True)
     handler.send_header(
         "WWW-Authenticate",
         f'Bearer resource_metadata="{_protected_resource_metadata_url(config)}"',
@@ -126,6 +153,25 @@ def _host_without_port(host: str) -> str:
 def _host_allowed(handler: BaseHTTPRequestHandler, config: Config) -> bool:
     host = _host_without_port(handler.headers.get("Host", ""))
     return host in {_host_without_port(item) for item in config.allowed_hosts}
+
+
+def _origin_allowed(handler: BaseHTTPRequestHandler, config: Config) -> bool:
+    raw_origin = handler.headers.get("Origin")
+    if raw_origin is None or not raw_origin.strip():
+        return True
+    if raw_origin.strip().lower() == "null":
+        return False
+    try:
+        normalized = normalize_origin(raw_origin)
+    except ValueError:
+        return False
+    trusted = set(config.allowed_origins)
+    if urlparse(config.public_base_url).scheme.lower() == "https":
+        try:
+            trusted.add(normalize_origin(config.public_base_url))
+        except ValueError:
+            pass
+    return normalized in trusted
 
 
 def _is_local_request(handler: BaseHTTPRequestHandler) -> bool:
@@ -326,6 +372,9 @@ class Handler(BaseHTTPRequestHandler):
                 _json_response(self, 502, {"error": "search_failed", "error_description": str(exc)})
             return
         if parsed.path in {"/mcp", _STATIC_MCP_PATH}:
+            if not _origin_allowed(self, self.server.config):
+                _json_response(self, 403, {"error": "forbidden_origin"}, no_store=True)
+                return
             try:
                 self._client_id()
             except Exception as exc:
@@ -349,20 +398,24 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         try:
             if parsed.path == "/oauth/register":
-                _json_response(self, 201, register_client(self.server.config, _read_json(self)))
+                _json_response(self, 201, register_client(self.server.config, _read_json(self)), no_store=True)
                 return
             if parsed.path == "/oauth/authorize":
                 payload = _read_json(self)
                 admin_secret = str(payload.pop("admin_secret", ""))
                 redirect = create_auth_redirect(self.server.config, {k: str(v) for k, v in payload.items()}, admin_secret)
                 self.send_response(302)
+                _send_security_headers(self, no_store=True)
                 self.send_header("Location", redirect)
                 self.end_headers()
                 return
             if parsed.path == "/oauth/token":
-                _json_response(self, 200, issue_token(self.server.config, _read_json(self)))
+                _json_response(self, 200, issue_token(self.server.config, _read_json(self)), no_store=True)
                 return
             if parsed.path in {"/mcp", _STATIC_MCP_PATH}:
+                if not _origin_allowed(self, self.server.config):
+                    _json_response(self, 403, {"error": "forbidden_origin"}, no_store=True)
+                    return
                 self._handle_mcp()
                 return
             if parsed.path == "/search":
@@ -530,6 +583,18 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             self._reject_mcp_auth(str(exc))
             return
+        media_type = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+        if media_type != "application/json":
+            _json_response(
+                self,
+                415,
+                {
+                    "error": "unsupported_media_type",
+                    "error_description": "MCP POST requires Content-Type: application/json.",
+                },
+                no_store=True,
+            )
+            return
         request_id = None
         try:
             request = _read_json(self)
@@ -563,6 +628,7 @@ class Handler(BaseHTTPRequestHandler):
             if method == "tools/list":
                 listed_snapshot, listing_metadata = self.server.registry.list_tools_snapshot(
                     auth_required=descriptor_auth_required,
+                    client_id=client_id,
                 )
                 audit_fields.update(listing_metadata)
             self.server.registry.audit.log("mcp_request", **audit_fields)
@@ -585,6 +651,8 @@ class Handler(BaseHTTPRequestHandler):
             elif request_id is None:
                 _empty_response(self, 202, {"MCP-Protocol-Version": protocol_version})
                 return
+            elif method == "ping":
+                result = {}
             elif method == "tools/list":
                 result = listed_snapshot
             elif method == "resources/list":
@@ -654,7 +722,7 @@ def main() -> None:
     try:
         from .downstream.manager import DownstreamMCPManager
         downstream_manager = DownstreamMCPManager()
-        project_root = Path(__file__).resolve().parents[2]
+        project_root = config.project_root or Path(__file__).resolve().parents[2]
         downstream_manager.start_all(project_root)
 
         ds_status = downstream_manager.get_status()

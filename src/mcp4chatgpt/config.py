@@ -8,6 +8,40 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 
+from .client_profiles import parse_static_client_profiles
+
+
+def normalize_origin(raw: str) -> str:
+    value = str(raw or "").strip()
+    if not value:
+        raise ValueError("Origin cannot be empty.")
+    parsed = urlparse(value)
+    scheme = parsed.scheme.lower()
+    if (
+        scheme not in {"http", "https"}
+        or not parsed.netloc
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path not in ("", "/")
+        or parsed.params
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError(f"Invalid origin (expected bare scheme://host[:port]): {value}")
+    return f"{scheme}://{parsed.netloc.lower()}"
+
+
+def _split_origins(value: str) -> tuple[str, ...]:
+    origins: list[str] = []
+    for part in value.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        normalized = normalize_origin(part)
+        if normalized not in origins:
+            origins.append(normalized)
+    return tuple(origins)
+
 
 def _load_dotenv(path: Path) -> None:
     if not path.exists():
@@ -94,6 +128,16 @@ class Config:
     personal_full_access: bool = False
     static_mcp_token: str = field(default="", repr=False)
     static_mcp_clients: tuple[tuple[str, str], ...] = field(default=(), repr=False)
+    project_root: Path | None = None
+    ui_apps_enabled: bool = True
+    allowed_origins: tuple[str, ...] = ()
+    static_client_profiles: tuple[tuple[str, str], ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.personal_full_access and self.local_auth_disabled:
+            raise ValueError(
+                "MCP_LOCAL_AUTH_DISABLED cannot be combined with MCP_PERSONAL_FULL_ACCESS."
+            )
 
     @property
     def static_auth_enabled(self) -> bool:
@@ -114,7 +158,9 @@ class Config:
 
 
 def load_config() -> Config:
-    project_root = Path(__file__).resolve().parents[2]
+    project_root = Path(
+        os.environ.get("MCP_PROJECT_ROOT", Path(__file__).resolve().parents[2])
+    ).expanduser().resolve()
     _load_dotenv(project_root / ".env")
 
     data_dir = Path(os.environ.get("MCP_DATA_DIR", project_root / "data")).expanduser().resolve()
@@ -167,6 +213,13 @@ def load_config() -> Config:
     personal_full_access = os.environ.get("MCP_PERSONAL_FULL_ACCESS", "").strip().lower() in {
         "1", "true", "yes", "on",
     }
+    ui_apps_enabled = os.environ.get("MCP_UI_APPS_ENABLED", "true").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+    allowed_origins = _split_origins(os.environ.get("MCP_ALLOWED_ORIGINS", ""))
+    static_client_profiles = parse_static_client_profiles(
+        os.environ.get("MCP_STATIC_CLIENT_PROFILES", "")
+    )
 
     return Config(
         public_base_url=public_base_url,
@@ -202,4 +255,8 @@ def load_config() -> Config:
         personal_full_access=personal_full_access,
         static_mcp_token=static_mcp_token,
         static_mcp_clients=_static_clients(os.environ.get("MCP_STATIC_CLIENTS", ""), static_mcp_token, secret),
+        project_root=project_root,
+        ui_apps_enabled=ui_apps_enabled,
+        allowed_origins=allowed_origins,
+        static_client_profiles=static_client_profiles,
     )

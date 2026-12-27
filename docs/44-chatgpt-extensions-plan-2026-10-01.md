@@ -1,6 +1,14 @@
 # ChatGPT Extensions 接入计划
 
-日期：2026-10-01。状态：已纳入路线图，尚未实现或完成客户端验收。
+日期：2026-10-01（2026-12-27 更新）。状态：E1 原型已基于开放标准 `io.modelcontextprotocol/ui`（`ui://mcp4chatgpt/status-dashboard.html`）+ Antigravity `com.google.antigravity/ui` entrypoints 实现并完成自动化测试，仍待 ChatGPT 桌面/Web 客户端真实渲染验收。
+
+## 2026-12-27 E1 实现摘要
+
+- 工具入口：`status_dashboard`（只读、所有参数可选、支持 `cwd` / `task_id` / `job_id` 查询；同时返回纯文本 `content` 和 `structuredContent`）。
+- 资源：`ui://mcp4chatgpt/status-dashboard.html`（MIME `text/html;profile=mcp-app`，默认拒绝 CSP：`connectDomains`/`resourceDomains`/`frameDomains`/`baseUriDomains` 均为空）。
+- 前端：`ui_apps/status_dashboard/` 基于 `@modelcontextprotocol/ext-apps@2.2.0` + `esbuild` 打包为单文件 `src/mcp4chatgpt/ui/status_dashboard.html`（零 `innerHTML`、零浏览器持久化存储、浅/深色主题自适应、响应式表格、刷新失败保留旧数据并标记 stale）。
+- 隔离与脱敏：服务端按调用方 `principal_hash` 过滤 durable jobs 与 coding tasks，日志与错误文本经 `safety.redact()` 脱敏；通过 `coding_tasks.inspect_task()` 只读观测验证是否过期。
+- 回退开关：`MCP_UI_APPS_ENABLED=false` 会从 `tools/list` 移除 `status_dashboard`，从 `resources/list` 移除 `ui://` 资源并拒绝 `resources/read`，其余工具不受影响。
 
 ## 1. 决策与优先级
 

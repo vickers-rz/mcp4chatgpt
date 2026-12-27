@@ -3,8 +3,10 @@
   "name": "mcp4chatgpt",
   "displayName": "MCP4ChatGPT",
   "version": "0.3.0",
-  "description": "Connects Antigravity to a running MCP4ChatGPT service over loopback.",
+  "description": "Connects Antigravity to an authenticated local MCP4ChatGPT service over loopback.",
   "suggestedPrompts": [
-    "Call MCP4ChatGPT server_info and report the service name and version."
+    "Call MCP4ChatGPT server_info and report the service name and version.",
+    "Open the MCP4ChatGPT status_dashboard to inspect downstream health, jobs, and coding tasks.",
+    "Use MCP4ChatGPT to search my local knowledge base or read a page with my logged-in Chrome session."
   ]
 }

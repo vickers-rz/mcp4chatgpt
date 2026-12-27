@@ -90,30 +90,44 @@ Supported MCP methods:
 
 - `initialize`
 - `notifications/initialized`
+- `ping`
 - `tools/list`
 - `tools/call`
 - `resources/list`
 - `resources/read`
+- `skills/list`
+- `skills/get`
 - `server/discover` when the modern protocol is enabled
 - `prompts/list`
+
+`POST /mcp` and `POST /gemini/mcp` validate `Host`, enforce an explicit
+`Origin` allowlist for browser-originated requests (`MCP_ALLOWED_ORIGINS` plus
+the HTTPS `MCP_PUBLIC_BASE_URL` origin; requests without `Origin` are allowed),
+and require `Content-Type: application/json` (returning HTTP `415` otherwise).
+HTTP responses include `X-Content-Type-Options: nosniff` and
+`X-Frame-Options: DENY` (plus `Cache-Control: no-store` on MCP and OAuth
+endpoints and a strict CSP on `/oauth/authorize`).
 
 ## Tool Registry
 
 All tool schemas and handlers are declared in `src/mcp4chatgpt/tools.py`.
 The registry is the only place the HTTP layer knows about individual tools.
-Internal `workspace/worktrees.py` and `workspace/worktree_store.py` are storage
-experiments; there is no public worktree tool or `local_ops` integration today.
+Managed Git worktrees and validated coding tasks are exposed via
+`local_worktree_*` and `coding_task_*` (scoped by principal and workspace, with
+`refs/mcp4chatgpt/scoped-tasks/<task_key>` CAS publication).
 
 Tool names are prefixed by capability:
 
-- `local_*`: local file, command, Git, patch, and durable job tools.
+- `local_*`: local file, command, Git read, strict file transaction, durable job, and managed worktree tools.
+- `coding_task_*`: scoped coding-task lifecycle tools on managed Git worktrees.
 - `pdf_*`: allowed-root PDF inspection and separate-output editing tools.
 - `computer_*`: allowlisted macOS GUI operations routed through CUA/Sky or native helpers.
 - `terminal_*`, `app_*`, and `apple_notes_*`: compatibility integrations through co-te.
 - `chrome_*`, `browser_*`, and `ext_*`: local Chrome fallback and extension-backed tools.
-- `web_*`: Brave search plus Firecrawl-backed search and page-processing tools.
+- `web_*` and `search_web` / `read_webpage`: local Chrome web entrypoints, archive store, plus Brave/Firecrawl APIs.
 - `knowledge_*`: local source-library tools.
-- configured downstream tools are dynamically namespaced by integration.
+- `status_dashboard`: read-only, principal-scoped status/jobs/coding-tasks dashboard tool bound to `ui://mcp4chatgpt/status-dashboard.html` (`MCP_UI_APPS_ENABLED=true`).
+- configured downstream tools (both `stdio` and allowlisted `http` transports, with optional `lazy_start`) are dynamically namespaced by integration.
 - `server_info`: backend status and configuration summary.
 
 This prefix split is deliberate: it helps ChatGPT choose the right capability
@@ -143,11 +157,14 @@ stream or configuration-file hot reload is implemented. Downstream servers that
 do not send change notifications retain their startup tool table until restarted.
 
 `MCP_TOOL_EXPOSURE=full` is the default and retains existing tools while
-adding the discovery entrypoints. `compact` lists server_info, all enabled
-computer tools, and the three discovery entrypoints. Exposure is a presentation
-choice, not an authorization boundary: hidden legacy names remain callable for
-cached clients and can also be discovered. Computer tools stay directly listed
-so normal GUI observe/action cycles do not require generic dispatch each turn.
+adding the discovery entrypoints. `compact` lists `server_info`, `search_web`,
+`read_webpage`, `status_dashboard` (when `MCP_UI_APPS_ENABLED=true`), and the
+three discovery entrypoints (`capability_search`, `capability_get`,
+`capability_call`). Computer tools are discovered on demand instead of listed
+at top level. Exposure is a presentation choice, not an authorization boundary:
+server-side per-principal authorization is enforced through
+`MCP_STATIC_CLIENT_PROFILES` and `CallContext.allowed_tools` (`full`, `probe`,
+`web_knowledge`, `antigravity`).
 
 ## Local Ops
 
@@ -278,9 +295,20 @@ Important variables:
 - `MCP_ALLOWED_HOSTS`: optional comma-separated additions to the HTTP `Host`
   header allowlist. Defaults already include `localhost`, `127.0.0.1`, `::1`,
   `MCP_BIND_HOST`, and the hostname from `MCP_PUBLIC_BASE_URL`.
+- `MCP_ALLOWED_ORIGINS`: optional comma-separated bare origins allowed on
+  browser-originated requests to `/mcp` and `/gemini/mcp` (in addition to the
+  HTTPS `MCP_PUBLIC_BASE_URL` origin).
 - `MCP_AUTH_SECRET`: local approval secret and token signing key.
+- `MCP_STATIC_TOKEN` / `MCP_STATIC_CLIENTS`: optional static bearer credentials
+  with named principal isolation (`static-mcp:<name>`).
+- `MCP_STATIC_CLIENT_PROFILES`: optional `name=profile` server-side tool
+  allowlist mappings (`full`, `probe`, `web_knowledge`, `antigravity`).
+- `MCP_LOCAL_AUTH_DISABLED`: loopback bypass only; rejected at startup when
+  combined with `MCP_PERSONAL_FULL_ACCESS=1`.
+- `MCP_UI_APPS_ENABLED`: serves `status_dashboard` and
+  `ui://mcp4chatgpt/status-dashboard.html` (default `true`).
 - `MCP_TOOL_EXPOSURE`: `full` (default) or `compact`; controls `tools/list`
-  only and does not disable direct calls.
+  only and does not replace `MCP_STATIC_CLIENT_PROFILES`.
 - `MCP_ALLOWED_ROOTS`: roots allowed for file, command, Git, and patch tools.
 - `MCP_CO_TE_PATH`: path to the reusable macOS terminal backend. If unset, the
   default is the sibling path `../codex_work_with_apps/co-te.py` relative to
@@ -340,9 +368,12 @@ Security impact:
 
 - No audio/video overview generation.
 - No custom crawler/browser infrastructure.
-- No Git write operations.
+- Direct `local_git_*` tools remain read-only; isolated Git worktree commits,
+  publication, and fast-forward integration happen through `coding_task_*`.
 - Knowledge retrieval is lexical, not embedding-based.
 - The HTTP MCP transport is a lightweight Streamable HTTP-compatible JSON-RPC
   implementation, not a full SDK-generated transport. It returns JSON responses
   for request POSTs, `202` with an empty body for notifications, and declines
   standalone SSE streams with `405`.
+- Downstream `http` integrations are supported with explicit `allow_tools` and
+  optional `lazy_start`.

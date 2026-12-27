@@ -1,0 +1,370 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+import threading
+import urllib.error
+import urllib.request
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from mcp4chatgpt import client_profiles, ui_resources
+from mcp4chatgpt.audit import AuditLogger
+from mcp4chatgpt.config import Config, normalize_origin
+from mcp4chatgpt.jobs import tool_api as job_tool_api
+from mcp4chatgpt.server import create_server
+from mcp4chatgpt.tools import ToolRegistry
+from mcp4chatgpt.workspace import coding_task_tool_api
+from test_core import make_config
+
+
+def _http_request(
+    url: str,
+    *,
+    method: str = "POST",
+    data: bytes | None = None,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, dict[str, str], bytes]:
+    req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
+    except urllib.error.HTTPError as exc:
+        try:
+            return exc.code, {k.lower(): v for k, v in exc.headers.items()}, exc.read()
+        finally:
+            exc.close()
+
+
+def _mcp_post(
+    url: str,
+    payload: dict,
+    *,
+    token: str | None = None,
+    content_type: str = "application/json",
+    extra_headers: dict[str, str] | None = None,
+) -> tuple[int, dict[str, str], dict]:
+    headers = {"Content-Type": content_type, **(extra_headers or {})}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    status, resp_headers, body = _http_request(
+        url,
+        method="POST",
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+    )
+    return status, resp_headers, json.loads(body.decode("utf-8") or "{}")
+
+
+def _init_git_repo(repo: Path) -> str:
+    repo.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.test"], check=True)
+    (repo / "app.txt").write_text("v1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "app.txt"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+    return subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+def test_config_forbids_full_access_with_local_auth_disabled(tmp_path):
+    base = make_config(tmp_path)
+    with pytest.raises(ValueError, match="MCP_LOCAL_AUTH_DISABLED"):
+        replace(base, personal_full_access=True, local_auth_disabled=True)
+
+
+def test_origin_normalization_and_profile_parsing():
+    assert normalize_origin("HTTPS://Example.TEST/") == "https://example.test"
+    with pytest.raises(ValueError):
+        normalize_origin("https://example.test/path")
+    with pytest.raises(ValueError):
+        normalize_origin("javascript:alert(1)")
+
+    parsed = client_profiles.parse_static_client_profiles(
+        "antigravity-local=antigravity, default=probe"
+    )
+    assert client_profiles.profile_for_principal("static-mcp:antigravity-local", parsed) == "antigravity"
+    assert client_profiles.profile_for_principal("static-mcp:other", parsed) == "probe"
+    assert client_profiles.profile_for_principal("static-mcp", parsed) == "probe"
+    assert client_profiles.profile_for_principal("oauth-client-1", parsed) == "full"
+
+    with pytest.raises(ValueError):
+        client_profiles.parse_static_client_profiles("bad=unknown_profile")
+    with pytest.raises(ValueError):
+        client_profiles.parse_static_client_profiles("dup=probe,dup=full")
+
+
+def test_transport_blocks_simple_content_type_and_untrusted_origin(tmp_path):
+    config = replace(
+        make_config(tmp_path),
+        public_base_url="https://mcp.example.test",
+        allowed_hosts=["127.0.0.1", "localhost", "mcp.example.test"],
+        allowed_origins=("https://trusted.example",),
+        local_auth_disabled=True,
+    )
+    server = create_server(config)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    mcp_url = f"http://{host}:{port}/mcp"
+    try:
+        status, headers, body = _mcp_post(
+            mcp_url,
+            {"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {}},
+            content_type="text/plain",
+        )
+        assert status == 415
+        assert body["error"] == "unsupported_media_type"
+        assert headers["x-content-type-options"] == "nosniff"
+        assert headers["x-frame-options"] == "DENY"
+        assert headers["cache-control"] == "no-store"
+
+        for bad_origin in ("https://evil.example", "null"):
+            status, headers, body = _mcp_post(
+                mcp_url,
+                {"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}},
+                extra_headers={"Origin": bad_origin},
+            )
+            assert status == 403
+            assert body["error"] == "forbidden_origin"
+            assert headers["cache-control"] == "no-store"
+
+            get_status, _, _ = _http_request(
+                mcp_url,
+                method="GET",
+                headers={"Origin": bad_origin},
+            )
+            assert get_status == 403
+
+        for good_origin in (None, "https://trusted.example", "https://mcp.example.test"):
+            extra = {"Origin": good_origin} if good_origin else None
+            status, headers, body = _mcp_post(
+                mcp_url,
+                {"jsonrpc": "2.0", "id": 3, "method": "ping", "params": {}},
+                extra_headers=extra,
+            )
+            assert status == 200
+            assert body["result"] == {}
+            assert headers["x-content-type-options"] == "nosniff"
+            assert headers["x-frame-options"] == "DENY"
+            assert headers["cache-control"] == "no-store"
+
+        status, headers, body = _mcp_post(
+            mcp_url,
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "ping",
+                "params": {
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                        "io.modelcontextprotocol/clientCapabilities": {},
+                    }
+                },
+            },
+            extra_headers={
+                "MCP-Protocol-Version": "2026-07-28",
+                "Mcp-Method": "ping",
+            },
+        )
+        assert status == 200
+        assert body["result"]["resultType"] == "complete"
+
+        auth_status, auth_headers, _ = _http_request(
+            f"http://{host}:{port}/oauth/authorize?client_id=c1",
+            method="GET",
+        )
+        assert auth_status == 200
+        assert auth_headers["x-content-type-options"] == "nosniff"
+        assert auth_headers["x-frame-options"] == "DENY"
+        assert auth_headers["cache-control"] == "no-store"
+        assert auth_headers["referrer-policy"] == "no-referrer"
+        assert "frame-ancestors 'none'" in auth_headers["content-security-policy"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(5)
+
+
+def test_per_principal_profiles_enforce_list_and_call_boundaries(tmp_path):
+    probe_token = "p" * 40
+    agy_token = "a" * 40
+    admin_token = "m" * 40
+    config = replace(
+        make_config(tmp_path),
+        static_mcp_clients=(
+            ("probe-client", probe_token),
+            ("agy-client", agy_token),
+            ("admin-client", admin_token),
+        ),
+        static_client_profiles=(
+            ("probe-client", "probe"),
+            ("agy-client", "antigravity"),
+        ),
+        tool_exposure="compact",
+    )
+    server = create_server(config)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    mcp_url = f"http://{host}:{port}/mcp"
+    try:
+        _, _, probe_list = _mcp_post(
+            mcp_url, {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}, token=probe_token
+        )
+        assert {t["name"] for t in probe_list["result"]["tools"]} == {"server_info", "status_dashboard"}
+
+        _, _, agy_list = _mcp_post(
+            mcp_url, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}, token=agy_token
+        )
+        agy_names = {t["name"] for t in agy_list["result"]["tools"]}
+        assert agy_names == client_profiles.ANTIGRAVITY_TOOLS
+        assert "local_run_command" not in agy_names
+        assert "capability_call" not in agy_names
+
+        for call_name, call_args in (
+            ("local_run_command", {"command": "echo nope"}),
+            ("MCP4ChatGPT.local_run_command", {"command": "echo nope"}),
+            ("capability_call", {"name": "local_run_command", "arguments": {"command": "echo nope"}}),
+        ):
+            _, _, err_resp = _mcp_post(
+                mcp_url,
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": call_name, "arguments": call_args}},
+                token=agy_token,
+            )
+            assert "error" in err_resp
+            assert "capability_not_allowed" in err_resp["error"]["message"]
+
+        _, _, ok_resp = _mcp_post(
+            mcp_url,
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "knowledge_list_sources", "arguments": {}}},
+            token=agy_token,
+        )
+        assert "result" in ok_resp
+
+        _, _, admin_list = _mcp_post(
+            mcp_url, {"jsonrpc": "2.0", "id": 5, "method": "tools/list", "params": {}}, token=admin_token
+        )
+        admin_names = {t["name"] for t in admin_list["result"]["tools"]}
+        assert "capability_call" in admin_names
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(5)
+
+
+def test_status_dashboard_ui_resource_scoping_staleness_and_rollback(tmp_path):
+    alice_token = "1" * 40
+    bob_token = "2" * 40
+    config = replace(
+        make_config(tmp_path),
+        static_mcp_clients=(("alice", alice_token), ("bob", bob_token)),
+        static_client_profiles=(("alice", "full"), ("bob", "antigravity")),
+    )
+    repo = config.allowed_roots[0] / "demo-repo"
+    _init_git_repo(repo)
+
+    registry = ToolRegistry(config, AuditLogger(config.audit_log))
+    tool_def = registry.tools["status_dashboard"].definition(auth_required=False)
+    assert tool_def["_meta"]["ui"]["resourceUri"] == ui_resources.STATUS_DASHBOARD_URI
+    assert tool_def["_meta"]["ui/resourceUri"] == ui_resources.STATUS_DASHBOARD_URI
+    entrypoints = tool_def["_meta"]["com.google.antigravity/ui"]["entrypoints"]
+    assert {item["type"] for item in entrypoints} == {"aux_pane", "global"}
+
+    resources = registry.list_tool_resources()["resources"]
+    ui_entry = next(item for item in resources if item["uri"] == ui_resources.STATUS_DASHBOARD_URI)
+    assert ui_entry["mimeType"] == ui_resources.MCP_APP_MIME_TYPE
+    ui_doc = registry.read_tool_resource(ui_resources.STATUS_DASHBOARD_URI, auth_required=False)
+    content_item = ui_doc["contents"][0]
+    assert content_item["mimeType"] == ui_resources.MCP_APP_MIME_TYPE
+    html = content_item["text"]
+    assert len(html.encode("utf-8")) < 10 * 1024 * 1024
+    assert '<meta name="color-scheme" content="light dark">' in html
+    assert "innerHTML" not in html
+    assert "localStorage" not in html
+    assert "sessionStorage" not in html
+
+    # Create a scoped job and coding task owned by alice.
+    job = job_tool_api.start(
+        config,
+        {"operation_id": "dash-job-1", "command": "printf 'api_key=supersecret12345\\n'", "cwd": str(repo)},
+        "static-mcp:alice",
+    )
+    job_id = job["job_id"]
+    # Wait briefly for job to complete.
+    import time
+    for _ in range(40):
+        status = job_tool_api.status(config, {"job_id": job_id}, "static-mcp:alice")
+        if status.get("state") in {"succeeded", "failed", "cancelled"}:
+            break
+        time.sleep(0.1)
+
+    task = coding_task_tool_api.create(
+        config,
+        {"task_id": "dash-task", "cwd": str(repo), "paths": ["app.txt"]},
+        "static-mcp:alice",
+    )
+    before = coding_task_tool_api.read_file(
+        config,
+        {"task_id": "dash-task", "cwd": str(repo), "path": "app.txt"},
+        "static-mcp:alice",
+    )
+    coding_task_tool_api.write_file(
+        config,
+        {
+            "task_id": "dash-task",
+            "cwd": str(repo),
+            "path": "app.txt",
+            "content": "v2\n",
+            "overwrite": True,
+            "expected_sha256": before["sha256"],
+            "full_replace_token": before["full_replace_token"],
+        },
+        "static-mcp:alice",
+    )
+    coding_task_tool_api.validate(
+        config,
+        {"task_id": "dash-task", "cwd": str(repo), "operation_id": "val-1", "command": "true"},
+        "static-mcp:alice",
+    )
+    # Modify validated task file so validation becomes stale.
+    (Path(task["path"]) / "app.txt").write_text("v3\n", encoding="utf-8")
+
+    alice_dash = registry.call_tool(
+        "status_dashboard",
+        {"cwd": str(repo), "job_id": job_id},
+        "static-mcp:alice",
+    )
+    assert alice_dash["content"][0]["type"] == "text"
+    alice_data = alice_dash["structuredContent"]
+    assert alice_data["caller"] == {"principal": "static-mcp:alice", "profile": "full"}
+    assert any(item["job_id"] == job_id for item in alice_data["jobs"])
+    assert alice_data["selected_job_logs"] is not None
+    stdout_text = alice_data["selected_job_logs"]["stdout"]["text"]
+    assert "supersecret12345" not in stdout_text
+    assert "[REDACTED]" in stdout_text
+    assert len(alice_data["coding_tasks"]) == 1
+    assert alice_data["coding_tasks"][0]["task_id"] == "dash-task"
+    assert alice_data["coding_tasks"][0]["validation_current"] is False
+
+    bob_dash = registry.call_tool("status_dashboard", {}, "static-mcp:bob")["structuredContent"]
+    assert bob_dash["caller"] == {"principal": "static-mcp:bob", "profile": "antigravity"}
+    assert bob_dash["jobs"] == []
+    assert bob_dash["coding_tasks"] == []
+
+    # Rollback switch disables both tool and ui:// resource cleanly.
+    disabled_registry = ToolRegistry(replace(config, ui_apps_enabled=False), AuditLogger(tmp_path / "disabled.jsonl"))
+    disabled_names = {t["name"] for t in disabled_registry.list_tools(auth_required=False)["tools"]}
+    assert "status_dashboard" not in disabled_names
+    disabled_resources = {r["uri"] for r in disabled_registry.list_tool_resources()["resources"]}
+    assert ui_resources.STATUS_DASHBOARD_URI not in disabled_resources
+    with pytest.raises(ValueError, match="Unknown UI resource"):
+        disabled_registry.read_tool_resource(ui_resources.STATUS_DASHBOARD_URI, auth_required=False)

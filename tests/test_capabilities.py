@@ -55,7 +55,7 @@ def test_full_default_and_compact_exposure_contract(tmp_path):
     compact = ToolRegistry(replace(config, tool_exposure="compact"), AuditLogger(config.audit_log))
     names = [x["name"] for x in compact.list_tools(auth_required=False)["tools"]]
     assert names == [
-        "server_info", "search_web", "read_webpage",
+        "server_info", "search_web", "read_webpage", "status_dashboard",
         "capability_search", "capability_get", "capability_call",
     ]
     assert any(n.startswith("computer_") for n in compact._catalog_names)

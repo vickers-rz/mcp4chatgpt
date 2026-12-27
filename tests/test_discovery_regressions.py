@@ -109,7 +109,7 @@ def test_real_downstream_runtime_notification_updates_directory(tmp_path, exposu
         assert 'docs__blocked' not in r._catalog_name_set
         if exposure == 'compact':
             assert [tool['name'] for tool in r.list_tools(auth_required=False)['tools']] == [
-                'server_info', 'search_web', 'read_webpage',
+                'server_info', 'search_web', 'read_webpage', 'status_dashboard',
                 'capability_search', 'capability_get', 'capability_call',
             ]
         versions = r.catalog_version
@@ -133,7 +133,7 @@ def test_real_downstream_runtime_notification_updates_directory(tmp_path, exposu
             assert r._capability_search({'query':'docs__fetch'})['matches'][0]['name'] == 'docs__fetch'
             if exposure == 'compact':
                 assert [tool['name'] for tool in r.list_tools(auth_required=False)['tools']] == [
-                    'server_info', 'search_web', 'read_webpage',
+                    'server_info', 'search_web', 'read_webpage', 'status_dashboard',
                     'capability_search', 'capability_get', 'capability_call',
                 ]
             uri = 'mcp4chatgpt://tools/docs__fetch'

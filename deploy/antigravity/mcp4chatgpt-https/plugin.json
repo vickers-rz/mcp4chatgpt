@@ -5,6 +5,8 @@
   "version": "0.3.0",
   "description": "Connects Antigravity to an authenticated MCP4ChatGPT service over HTTPS.",
   "suggestedPrompts": [
-    "Call MCP4ChatGPT HTTPS server_info and report the service name and version."
+    "Call MCP4ChatGPT HTTPS server_info and report the service name and version.",
+    "Open the MCP4ChatGPT HTTPS status_dashboard to inspect downstream health, jobs, and coding tasks.",
+    "Use MCP4ChatGPT HTTPS to search my local knowledge base or read a page with my logged-in Chrome session."
   ]
 }
