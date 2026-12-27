@@ -195,10 +195,22 @@ func hitTestWindow(_ app: AXUIElement, pid: pid_t, rect: CGRect) -> AXUIElement?
 
 func allWindows(_ app: AXUIElement, pid: pid_t) -> [AXUIElement] {
     // AXWindows can contain tiny utility surfaces that also appear as layer-0
-    // WindowServer entries. Pair normal AX windows with a substantial CGWindow
-    // root instead of trusting every AXWindow blindly.
+    // WindowServer entries, and macOS omits off-Space windows from kAXWindowsAttribute
+    // when another app holds a Fullscreen Space even though kAXMainWindowAttribute and
+    // kAXFocusedWindowAttribute still reference the app's active AXWindow.
+    // Pair normal AX windows with a substantial CGWindow root instead of trusting
+    // every AXWindow blindly.
     let serverRecords = windowServerRecords(pid: pid)
-    let candidates = value(app, kAXWindowsAttribute as CFString) as? [AXUIElement] ?? []
+    var candidates = value(app, kAXWindowsAttribute as CFString) as? [AXUIElement] ?? []
+    for fallbackAttr in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
+        if let extra = value(app, fallbackAttr as CFString),
+           CFGetTypeID(extra) == AXUIElementGetTypeID() {
+            let element = extra as! AXUIElement
+            if !candidates.contains(where: { axSame($0, element) }) {
+                candidates.append(element)
+            }
+        }
+    }
     let direct = candidates.filter {
         !axSame($0, app) &&
         string($0, kAXRoleAttribute as CFString) == (kAXWindowRole as String)
