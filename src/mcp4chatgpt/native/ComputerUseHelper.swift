@@ -617,6 +617,16 @@ func waitForActiveWindow(
     return (front, onScreenWindowCount(app, pid: pid))
 }
 
+func hasExistingUnminimizedWindow(_ app: AXUIElement, pid: pid_t) -> Bool {
+    let serverRecords = windowServerRecords(pid: pid)
+    guard !serverRecords.isEmpty else { return false }
+    let windows = allWindows(app, pid: pid)
+    let minimizedCount = windows.filter {
+        (value($0, kAXMinimizedAttribute as CFString) as? NSNumber)?.boolValue == true
+    }.count
+    return serverRecords.count > minimizedCount
+}
+
 func launchApp(_ args: [String: Any]) throws -> [String: Any] {
     let allowlist = try allowed(args)
     guard let id = args["app_id"] as? String,
@@ -631,18 +641,30 @@ func launchApp(_ args: [String: Any]) throws -> [String: Any] {
         if shouldActivate {
             snapshots.removeAll()
             displaySnapshots.removeAll()
-            let axApp = AXUIElementCreateApplication(existing.processIdentifier)
+            let pid = existing.processIdentifier
+            let axApp = AXUIElementCreateApplication(pid)
             _ = existing.activate(options: [])
-            var status = waitForActiveWindow(
-                axApp,
-                pid: existing.processIdentifier,
-                attempts: 12,
-                intervalMicros: 25_000
-            )
-            // Finder owns a Desktop AXScrollArea on every Space, so existing.activate()
-            // can make Finder frontmost without switching Spaces or opening a folder window.
-            // Reopen via LaunchServices whenever no on-screen AXWindow is present yet.
-            if (!status.activated || status.onScreenWindows == 0),
+            activated = waitForFrontmost(pid, attempts: 12, intervalMicros: 25_000)
+            if !activated {
+                _ = AXUIElementSetAttributeValue(
+                    axApp,
+                    kAXFrontmostAttribute as CFString,
+                    kCFBooleanTrue
+                )
+                activated = waitForFrontmost(pid, attempts: 12, intervalMicros: 25_000)
+            }
+            onScreenWindows = onScreenWindowCount(axApp, pid: pid)
+
+            // Never send LaunchServices reopen ('rapp') to windowless or minimized-only apps:
+            // doing so can open NSOpenPanel / Untitled documents (TextEdit), new shells (Terminal),
+            // blank windows (Safari), or personal Recents folders (0-window Finder).
+            // Only use openApplication when an existing unminimized window already exists AND either:
+            // - normal app could not become frontmost via NSRunningApplication / AXFrontmost, or
+            // - Finder became frontmost via its per-Space Desktop AXScrollArea while its existing
+            //   folder window remains on another Space (onScreenWindows == 0).
+            let needsFinderSpaceSwitch = (id == "com.apple.finder" && onScreenWindows == 0)
+            if (!activated || needsFinderSpaceSwitch),
+               hasExistingUnminimizedWindow(axApp, pid: pid),
                let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
                 let semaphore = DispatchSemaphore(value: 0)
                 let configuration = NSWorkspace.OpenConfiguration()
@@ -651,15 +673,15 @@ func launchApp(_ args: [String: Any]) throws -> [String: Any] {
                     semaphore.signal()
                 }
                 _ = semaphore.wait(timeout: .now() + 5)
-                status = waitForActiveWindow(
+                let status = waitForActiveWindow(
                     axApp,
-                    pid: existing.processIdentifier,
+                    pid: pid,
                     attempts: 36,
                     intervalMicros: 25_000
                 )
+                activated = status.activated
+                onScreenWindows = status.onScreenWindows
             }
-            activated = status.activated
-            onScreenWindows = status.onScreenWindows
         }
         var result: [String: Any] = [
             "success": true,
