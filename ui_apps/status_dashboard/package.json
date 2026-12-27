@@ -1,0 +1,14 @@
+{
+  "name": "mcp4chatgpt-status-dashboard",
+  "private": true,
+  "version": "0.3.0",
+  "type": "module",
+  "description": "Single-file MCP Apps (ui://) read-only status and tasks dashboard for MCP4ChatGPT.",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/ext-apps": "2.2.0",
+    "esbuild": "^0.25.0"
+  }
+}

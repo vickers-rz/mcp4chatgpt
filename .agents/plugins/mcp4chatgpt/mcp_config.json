@@ -1,0 +1,50 @@
+{
+  "mcpServers": {
+    "gateway": {
+      "serverUrl": "http://127.0.0.1:8766/mcp",
+      "headers": {
+        "Authorization": "Bearer ${MCP4CHATGPT_TOKEN}"
+      },
+      "variables": [
+        {
+          "name": "MCP4CHATGPT_TOKEN",
+          "title": "MCP4ChatGPT access token",
+          "description": "Enter the named static token provisioned for Antigravity in MCP_STATIC_CLIENTS."
+        }
+      ],
+      "enabledTools": [
+        "server_info",
+        "status_dashboard",
+        "search_web",
+        "read_webpage",
+        "ext_connection_status",
+        "ext_web_rag",
+        "ext_archive_webpage",
+        "web_archive_search",
+        "web_archive_fetch",
+        "web_add_to_knowledge",
+        "knowledge_add_source",
+        "knowledge_list_sources",
+        "knowledge_search",
+        "knowledge_fetch",
+        "knowledge_summarize",
+        "local_list_jobs",
+        "local_job_status",
+        "local_job_logs",
+        "coding_task_inspect",
+        "local_worktree_list",
+        "local_worktree_status",
+        "pdf_inspect",
+        "pdf_search_text"
+      ],
+      "tools": {
+        "server_info": {
+          "eager": true
+        },
+        "status_dashboard": {
+          "eager": true
+        }
+      }
+    }
+  }
+}

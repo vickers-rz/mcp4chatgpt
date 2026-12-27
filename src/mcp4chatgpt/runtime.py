@@ -60,7 +60,7 @@ def main() -> None:
     )
 
     config = load_config()
-    project_root = Path(__file__).resolve().parents[2]
+    project_root = config.project_root or Path(__file__).resolve().parents[2]
     manager = DownstreamMCPManager()
     try:
         manager.start_all(project_root)

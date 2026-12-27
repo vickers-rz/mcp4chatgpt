@@ -51,7 +51,13 @@ if command -v tmux >/dev/null 2>&1 && [ "${MCP_USE_LAUNCHD:-0}" != "1" ]; then
   # Explicit profile settings must reach new panes even in an existing tmux server.
   set --
   if [ -n "${MCP_TOOL_EXPOSURE:-}" ]; then
-    set -- -e "MCP_TOOL_EXPOSURE=$MCP_TOOL_EXPOSURE"
+    set -- "$@" -e "MCP_TOOL_EXPOSURE=$MCP_TOOL_EXPOSURE"
+  fi
+  if [ -n "${MCP_PROJECT_ROOT:-}" ]; then
+    set -- "$@" -e "MCP_PROJECT_ROOT=$MCP_PROJECT_ROOT"
+  fi
+  if [ -n "${PYTHON_BIN:-}" ]; then
+    set -- "$@" -e "PYTHON_BIN=$PYTHON_BIN"
   fi
   tmux new-session -d "$@" \
     -e "MCP_BIND_HOST=$MCP_BIND_HOST" \

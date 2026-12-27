@@ -27,7 +27,7 @@ build-backend = "setuptools.build_meta"
 where = ["src"]
 
 [tool.setuptools.package-data]
-mcp4chatgpt = ["native/*.swift"]
+mcp4chatgpt = ["native/*.swift", "ui/*.html"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

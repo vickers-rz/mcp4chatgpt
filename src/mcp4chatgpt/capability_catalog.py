@@ -59,6 +59,7 @@ _CATEGORY_MEMBERS: dict[str, frozenset[str]] = {
         "local_git_status", "local_git_diff", "local_git_log", "local_git_show",
     }),
     "workspace": frozenset({
+        "status_dashboard",
         "coding_task_read_file", "coding_task_write_file", "coding_task_apply_patch",
         "local_worktree_create", "local_worktree_status", "local_worktree_list", "local_worktree_remove",
         "coding_task_create", "coding_task_inspect", "coding_task_validate", "coding_task_reconcile_validation", "coding_task_publish", "coding_task_integrate",
@@ -81,6 +82,7 @@ _CATEGORY_MEMBERS: dict[str, frozenset[str]] = {
 
 
 _KEYWORDS: dict[str, tuple[str, ...]] = {
+    "status_dashboard": ("status", "dashboard", "health", "jobs", "coding", "task", "downstream", "面板", "状态", "健康", "任务"),
     "local_strict_write_file": ('strict', 'write', '严格写入', '幂等写入'),
     "local_strict_apply_patch": ('file', 'patch', 'strict', '文件', '补丁'),
     "local_operation_status": ('operation', 'status', '操作', '状态'),
@@ -155,6 +157,9 @@ _KEYWORDS: dict[str, tuple[str, ...]] = {
 
 
 _EXAMPLES: dict[str, tuple[dict[str, Any], ...]] = {
+    "status_dashboard": (
+        {},
+    ),
     "pdf_inspect": (
         {"path": "/allowed/report.pdf", "max_chars": 12000},
     ),

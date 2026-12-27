@@ -190,6 +190,10 @@ _AUTHORIZE_FORM_PARAMS = frozenset({
 })
 
 
+# TODO(security): /oauth/authorize authenticates a single operator with a
+# stateless high-entropy MCP_AUTH_SECRET and sets no browser session cookies,
+# so cookie CSRF tokens, password complexity rules, and MFA are intentionally
+# omitted here. Add CSRF/session/MFA if converting to multi-user accounts.
 def render_authorize_form(params: dict[str, str]) -> bytes:
     # Only forward known OAuth params to avoid reflective injection via
     # unexpected query-string keys.
