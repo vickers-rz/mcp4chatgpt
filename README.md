@@ -183,6 +183,22 @@ Codex/co-te helpers, and start the MCP service again:
 `restart-clean` is accepted as an alias. This is intentionally separate from
 plain `restart`, which only restarts the MCP service and Cloudflare Tunnel.
 
+## Google Antigravity
+
+Open this checkout as a project in the Antigravity App and select **This
+computer**. The workspace discovers the plugin in
+[`.agents/plugins/mcp4chatgpt`](.agents/plugins/mcp4chatgpt) after you trust
+the project. The plugin connects to the running MCP4ChatGPT service at
+`http://127.0.0.1:8766/mcp` and exposes `server_info` for the initial check.
+This configuration uses the server's optional loopback authentication mode
+when it is already enabled. For services that require authentication, supply a
+separate bearer credential in your private Antigravity configuration.
+
+Run `./MCP4ChatGPT.command status` to check the service. To validate the plugin
+package, run `agy plugin validate .agents/plugins/mcp4chatgpt`. In Antigravity,
+open a fresh project conversation and request the plugin's `server_info` tool.
+A successful check returns the service name and version.
+
 ## ChatGPT Connector
 
 Use OAuth authentication.

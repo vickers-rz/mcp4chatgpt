@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "gateway": {
+      "serverUrl": "http://127.0.0.1:8766/mcp",
+      "enabledTools": ["server_info"],
+      "tools": {
+        "server_info": {"eager": true}
+      }
+    }
+  }
+}
