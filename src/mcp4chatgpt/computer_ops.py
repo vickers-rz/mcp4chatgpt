@@ -152,7 +152,9 @@ def screenshot_display(config: Config, display_id: str) -> RawMCPToolResult:
     return _image_result(_call(config, "screenshot_display", display_id=display_id))
 
 
-def launch_app(config: Config, app_id: str) -> dict[str, Any]:
+def launch_app(config: Config, app_id: str, activate: bool = False) -> dict[str, Any]:
+    if activate:
+        return _call(config, "launch_app", app_id, activate=True)
     return _call(config, "launch_app", app_id)
 
 

@@ -289,8 +289,18 @@ _TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     ),
     _build_static_tool_def(
         "computer_launch_app",
-        "Launch or bind an allowlisted macOS application. CUA/Sky is preferred and can launch the app in the background; the native helper is fallback.",
-        _schema({"app_id": {"type": "string"}}, ["app_id"]),
+        "Launch or bind an allowlisted macOS application. CUA/Sky is preferred and can launch the app in the background; the native helper is fallback. Set activate=true to explicitly bring an already-running app (and its Space) to the foreground before observing.",
+        _schema(
+            {
+                "app_id": {"type": "string"},
+                "activate": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Explicitly activate the app and switch to its macOS Space before observing.",
+                },
+            },
+            ["app_id"],
+        ),
         read_only=False,
         destructive=True,
         open_world=True,
@@ -768,7 +778,11 @@ class DesktopStdioServer:
                     arguments.get("pid"),
                 )
             if name == "computer_launch_app":
-                return computer_ops.launch_app(cfg, arguments["app_id"])
+                return computer_ops.launch_app(
+                    cfg,
+                    arguments["app_id"],
+                    activate=bool(arguments.get("activate", False)),
+                )
             if name == "computer_activate_window":
                 return computer_ops.activate_window(cfg, arguments)
             if name == "computer_click":

@@ -565,3 +565,22 @@ def test_map_tool_error_falls_back_on_pipe_startup_failure_and_ignores_docs() ->
     )
     assert generic_with_docs.code == "cua_operation_failed"
     assert generic_with_docs.fallback_allowed is True
+
+
+def test_launch_app_activate_bypasses_cua_and_forwards_flag(tmp_path: Path) -> None:
+    cfg = replace(_config(tmp_path), computer_backend="auto")
+    assert computer_cua_backend.supports("launch_app", {"app_id": "com.apple.Safari"}) is True
+    assert computer_cua_backend.supports("launch_app", {"app_id": "com.apple.Safari", "activate": True}) is False
+    with (
+        patch.object(computer_ops.computer_cua_backend, "call") as cua_call,
+        patch.object(
+            computer_ops.computer_backend,
+            "call",
+            return_value={"success": True, "effect": "completed", "activated": True},
+        ) as native_call,
+    ):
+        res = computer_ops.launch_app(cfg, "com.apple.Safari", activate=True)
+    assert res["activated"] is True
+    cua_call.assert_not_called()
+    assert native_call.call_args.args[0] == "launch_app"
+    assert native_call.call_args.args[1]["activate"] is True

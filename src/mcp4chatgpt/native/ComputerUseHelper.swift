@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Darwin
 import Foundation
 import ScreenCaptureKit
 
@@ -14,7 +15,7 @@ struct Snapshot {
     let id: String
     let appID: String
     let pid: pid_t
-    let launched: Date
+    let launched: UInt64
     let windowID: String
     let window: AXUIElement
     let created: Date
@@ -26,7 +27,7 @@ struct SelectionRequired: Error { let result: [String: Any] }
 struct WindowRecord {
     let appID: String
     let pid: pid_t
-    let launched: Date
+    let launched: UInt64
     let window: AXUIElement
 }
 var windowRecords: [String: WindowRecord] = [:]
@@ -241,6 +242,22 @@ func allowed(_ args: [String: Any]) throws -> [String] {
     return apps
 }
 
+func processIdentity(_ running: NSRunningApplication) -> UInt64? {
+    if let date = running.launchDate {
+        let raw = date.timeIntervalSince1970 * 1_000_000
+        if raw.isFinite && raw > 0 {
+            return UInt64(raw)
+        }
+    }
+    var info = proc_bsdinfo()
+    let expected = Int32(MemoryLayout<proc_bsdinfo>.stride)
+    let bytes = proc_pidinfo(running.processIdentifier, PROC_PIDTBSDINFO, 0, &info, expected)
+    guard bytes == expected, info.pbi_start_tvsec > 0 || info.pbi_start_tvusec > 0 else {
+        return nil
+    }
+    return info.pbi_start_tvsec &* 1_000_000 &+ info.pbi_start_tvusec
+}
+
 func targetApp(_ args: [String: Any]) throws -> (String, NSRunningApplication, AXUIElement) {
     let apps = try allowed(args)
     guard let id = args["app_id"] as? String, apps.contains("*") || apps.contains(id) else { throw HelperFailure("app_not_allowed") }
@@ -258,7 +275,7 @@ func targetApp(_ args: [String: Any]) throws -> (String, NSRunningApplication, A
         }
         running = matches[0]
     }
-    guard running.launchDate != nil else { throw HelperFailure("process_identity_unavailable") }
+    guard processIdentity(running) != nil else { throw HelperFailure("process_identity_unavailable") }
     guard AXIsProcessTrusted() else { throw HelperFailure("accessibility_permission_required") }
     return (id, running, AXUIElementCreateApplication(running.processIdentifier))
 }
@@ -266,7 +283,7 @@ func targetApp(_ args: [String: Any]) throws -> (String, NSRunningApplication, A
 func selectedWindow(_ app: AXUIElement, running: NSRunningApplication, requested: String?) throws -> (String, AXUIElement, [[String: Any]]) {
     let pid = running.processIdentifier
     let appID = running.bundleIdentifier!
-    let launched = running.launchDate!
+    guard let launched = processIdentity(running) else { throw HelperFailure("process_identity_unavailable") }
     // Materialize once: candidate metadata and the selected AX reference agree.
     let windows = allWindows(app, pid: pid)
     windowRecords = windowRecords.filter { _, record in
@@ -302,7 +319,7 @@ func requireSnapshot(_ args: [String: Any], elementID: String? = nil) throws -> 
     var bound = args
     bound["pid"] = Int(snapshot.pid)
     let (_, running, app) = try targetApp(bound)
-    guard snapshot.launched == running.launchDate else { throw HelperFailure("stale_process") }
+    guard snapshot.launched == processIdentity(running) else { throw HelperFailure("stale_process") }
     guard allWindows(app, pid: running.processIdentifier).contains(where: { axSame($0, snapshot.window) }) else { throw HelperFailure("stale_window") }
     if let elementID {
         guard let element = snapshot.elements[elementID], contains(snapshot.window, element) else { throw HelperFailure("stale_element") }
@@ -343,7 +360,8 @@ func state(_ args: [String: Any]) throws -> [String: Any] {
             queue.append(contentsOf: childElements.prefix(room).map { ($0, depth + 1) })
         }
     }
-    snapshots["\(id):\(running.processIdentifier)"] = Snapshot(id: snapshotID, appID: id, pid: running.processIdentifier, launched: running.launchDate!, windowID: windowID, window: window, created: Date(), elements: objects)
+    guard let launched = processIdentity(running) else { throw HelperFailure("process_identity_unavailable") }
+    snapshots["\(id):\(running.processIdentifier)"] = Snapshot(id: snapshotID, appID: id, pid: running.processIdentifier, launched: launched, windowID: windowID, window: window, created: Date(), elements: objects)
     return ["status": "ok", "app_id": id, "pid": Int(running.processIdentifier), "window_id": windowID, "windows": available, "snapshot_id": snapshotID, "elements": output, "truncated": omitted || next < queue.count]
 }
 
@@ -546,9 +564,24 @@ func launchApp(_ args: [String: Any]) throws -> [String: Any] {
           allowlist.contains("*") || allowlist.contains(id) else {
         throw HelperFailure("app_not_allowed")
     }
+    let shouldActivate = args["activate"] as? Bool ?? false
     if let existing = NSRunningApplication.runningApplications(withBundleIdentifier: id)
         .first(where: { !$0.isTerminated }) {
-        return [
+        var activated = false
+        if shouldActivate {
+            activated = existing.activate()
+            if !activated, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
+                let semaphore = DispatchSemaphore(value: 0)
+                let configuration = NSWorkspace.OpenConfiguration()
+                configuration.activates = true
+                NSWorkspace.shared.openApplication(at: url, configuration: configuration) { _, _ in
+                    semaphore.signal()
+                }
+                _ = semaphore.wait(timeout: .now() + 5)
+                activated = NSWorkspace.shared.frontmostApplication?.processIdentifier == existing.processIdentifier
+            }
+        }
+        var result: [String: Any] = [
             "success": true,
             "effect": "completed",
             "app_id": id,
@@ -556,6 +589,10 @@ func launchApp(_ args: [String: Any]) throws -> [String: Any] {
             "already_running": true,
             "observe_again": true,
         ]
+        if shouldActivate {
+            result["activated"] = activated
+        }
+        return result
     }
     guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else {
         throw HelperFailure("application_not_found")
@@ -565,6 +602,9 @@ func launchApp(_ args: [String: Any]) throws -> [String: Any] {
     var launched: NSRunningApplication?
     var launchError: Error?
     let configuration = NSWorkspace.OpenConfiguration()
+    if shouldActivate {
+        configuration.activates = true
+    }
     NSWorkspace.shared.openApplication(at: url, configuration: configuration) { app, error in
         launched = app
         launchError = error
@@ -592,7 +632,7 @@ func listWindows(_ args: [String: Any]) throws -> [String: Any] {
     let (id, running, app) = try targetApp(args)
     let windows = allWindows(app, pid: running.processIdentifier)
     let serverRecords = windowServerRecords(pid: running.processIdentifier)
-    let launched = running.launchDate!
+    guard let launched = processIdentity(running) else { throw HelperFailure("process_identity_unavailable") }
 
     windowRecords = windowRecords.filter { _, record in
         record.pid != running.processIdentifier ||

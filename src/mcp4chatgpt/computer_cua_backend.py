@@ -96,6 +96,9 @@ def supports(operation: str, args: dict[str, Any]) -> bool:
     # The first CUA integration has no PID fence.  Exact-PID requests stay native.
     if args.get("pid") is not None:
         return False
+    # Explicit foreground / Space-switching activation runs directly on native.
+    if operation == "launch_app" and args.get("activate"):
+        return False
     if operation in _SNAPSHOT_OPERATIONS:
         return is_cua_snapshot(args.get("snapshot_id"))
     if operation == "screenshot":
