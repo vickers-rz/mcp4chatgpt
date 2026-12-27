@@ -189,15 +189,21 @@ Open this checkout as a project in the Antigravity App and select **This
 computer**. The workspace discovers the plugin in
 [`.agents/plugins/mcp4chatgpt`](.agents/plugins/mcp4chatgpt) after you trust
 the project. The plugin connects to the running MCP4ChatGPT service at
-`http://127.0.0.1:8766/mcp` and exposes `server_info` for the initial check.
-This configuration uses the server's optional loopback authentication mode
+`http://127.0.0.1:8766/mcp` and requests `server_info` for the initial check.
+This configuration uses the server's optional loopback access setting
 when it is already enabled. For services that require authentication, supply a
 separate bearer credential in your private Antigravity configuration.
 
-Run `./MCP4ChatGPT.command status` to check the service. To validate the plugin
-package, run `agy plugin validate .agents/plugins/mcp4chatgpt`. In Antigravity,
-open a fresh project conversation and request the plugin's `server_info` tool.
-A successful check returns the service name and version.
+Run `curl -fsS http://127.0.0.1:8766/health` to check the service and
+`agy plugin validate .agents/plugins/mcp4chatgpt` to validate the package.
+If workspace discovery finds the server but the conversation cannot call its
+tools, run `agy plugin install .agents/plugins/mcp4chatgpt` to install it in
+your local Antigravity profile. Verify it in **Plugins > Installed >
+MCP4ChatGPT > MCP**, then open a fresh project conversation and call
+`server_info`. A successful check returns the service name and version.
+Antigravity App 2.43.1 displayed all advertised tools in the plugin details
+despite the `enabledTools` entry. The MCP service applies its own authorization
+to incoming tool calls.
 
 ## ChatGPT Connector
 
